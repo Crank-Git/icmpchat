@@ -32,14 +32,14 @@ An echo request has a payload, and almost nobody looks at it. icmpchat puts the 
 
 The part I like is the acknowledgment. The peer's kernel answers every echo request on its own, so the reply that comes back is a free delivery receipt. The sender prints `✓` when it arrives and `✗ (no reply)` when it doesn't. Nobody crafts a reply by hand.
 
-From there I added chunking for long messages, an optional `--key` for AES-256-GCM, and a relay for rooms with more than two people. The relay is also what gets macOS working, since the macOS kernel keeps incoming echo requests to itself.
+From there I added chunking for long messages, optional AES-256-GCM encryption, and a relay for rooms with more than two people. The relay is also what gets macOS working, since the macOS kernel keeps incoming echo requests to itself.
 
 ## Requirements
 
 - **Root to receive.** The listener needs a raw `ip4:icmp` socket. Without root, icmpchat says so and runs send-only.
 - **Sending without root** works on macOS and on Linux hosts that allow unprivileged ICMP (`SOCK_DGRAM`) sockets. Otherwise the sender falls back to a raw socket, which needs root too.
 - **ICMP between the hosts.** Many networks rate-limit or drop it.
-- **macOS:** allow incoming requests in *System Settings → Network → Firewall → Options*, and use [relay mode](#relay) to receive.
+- **Linux to receive in direct mode, and to run a relay.** The macOS kernel answers echo requests itself and never passes them to a program, whatever the firewall settings. A Mac can send in direct mode, and can both send and receive through a [relay](#relay).
 - **Go 1.26.5 or later**, only if you build from source.
 
 ## Install
@@ -67,7 +67,7 @@ icmpchat --peer 127.0.0.1 --name alice
 
 Type `hi there` and press Enter. Your kernel answers the echo request, so you get a `✓`. You'll also see `running in send-only mode; enable receiving with sudo.`, which is normal without root.
 
-To chat between two hosts, run each side as root and point it at the other:
+To chat between two Linux hosts, run each side as root and point it at the other:
 
 ```sh
 # on host A (192.0.2.20)
@@ -90,12 +90,19 @@ Incoming messages print on their own line above the prompt, with the local time:
 14:03:07 bob: on you
 ```
 
-Add `--key <passphrase>` on both sides to encrypt. A message sealed with the wrong key is dropped without a word, so if nothing shows up, check the passphrase first.
+To encrypt, put the same passphrase in a file on both sides and pass it with `--key-file`:
+
+```sh
+(umask 077; echo 'a long random passphrase' > ~/.icmpchat-key)
+sudo icmpchat --peer 192.0.2.10 --name alice --key-file ~/.icmpchat-key
+```
+
+A message sealed with the wrong key is dropped without a word, so if nothing shows up, check the passphrase first.
 
 ## Usage
 
 ```sh
-icmpchat [--peer <ip> | --relay <ip>] [--name <nick>] [--room <name>] [--key <passphrase>]
+icmpchat [--peer <ip> | --relay <ip>] [--name <nick>] [--room <name>] [--key-file <path> | --key <passphrase>]
 ```
 
 | Flag | What it does | Default |
@@ -104,14 +111,15 @@ icmpchat [--peer <ip> | --relay <ip>] [--name <nick>] [--room <name>] [--key <pa
 | `--relay` | Relay IP for room chat. Pass this or `--peer`, not both. | none |
 | `--name` | Your display name. | `anon` |
 | `--room` | Room to join through the relay. | `lobby` |
-| `--key` | Passphrase. Turns on AES-256-GCM. | off |
+| `--key-file` | File holding the passphrase. Turns on AES-256-GCM. | off |
+| `--key` | The passphrase itself. Other users on the machine can see it in the process list, so prefer `--key-file`. | off |
 | `--verbose` | Logs relay polls to stderr. | off |
 
 Anything over the 1000-byte payload limit is split into chunks and reassembled on the other side. If a long message fails partway, you get `✗ (partial send: N of M chunks delivered; peer may see an incomplete message)`.
 
 ## Relay
 
-Direct mode is one-to-one. The relay (`cmd/relay`) gives you rooms of any size and works when clients can't reach each other directly. It needs root. Run it on a host every client can ping:
+Direct mode is one-to-one. The relay (`cmd/relay`) gives you rooms of any size and works when clients can't reach each other directly. It needs root and must run on Linux. Run it on a host every client can ping:
 
 ```sh
 sudo relay --addr 192.0.2.1
@@ -134,7 +142,7 @@ Clients poll the relay about once a second, and the relay hands queued messages 
 
 ## How it works
 
-Every payload starts with the 4-byte magic `ICHT`, so the listener ignores ordinary pings. The listener also drops echo replies and anything not from the peer. With `--key`, everything after the 5-byte `magic` + `ver` header is sealed, so a receiver can still filter without the key. The byte layout, the relay header and its flags are in [docs/protocol.md](docs/protocol.md).
+Every payload starts with the 4-byte magic `ICHT`, so the listener ignores ordinary pings. The listener also drops echo replies and anything not from the peer. With a key, everything after the 5-byte `magic` + `ver` header is sealed, so a receiver can still filter without the key. The byte layout, the relay header and its flags are in [docs/protocol.md](docs/protocol.md).
 
 ## Documentation
 
@@ -158,7 +166,7 @@ The e2e tests build the real binary and send to `127.0.0.1`. They skip on Linux 
 
 This is a toy transport, not a secure one.
 
-- `--key` hides and authenticates the message content only. Anyone on the path still sees ICMP echo traffic between your hosts, plus the 5-byte header and, in relay mode, the room name.
+- Encryption hides and authenticates the message content only. Anyone on the path still sees ICMP echo traffic between your hosts, plus the 5-byte header and, in relay mode, the room name.
 - The key is `SHA-256(passphrase)` with no salt and no stretching. Use a long random passphrase.
 - The listener and the relay run as root.
 
