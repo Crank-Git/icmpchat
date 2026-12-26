@@ -82,13 +82,16 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26"
+      # The runner disables unprivileged ICMP sockets, so this covers the
+      # sender's raw-socket fallback.
+      - name: Run the single-host script
+        run: sudo env "PATH=$PATH" scripts/e2e_remote.sh "$(hostname -I | awk '{print $1}')" ci
       - name: Run all tests as root
         run: |
           set -o pipefail
+          sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
           sudo env "PATH=$PATH" go test ./... -count=1 -v | tee test.log
           if grep -e '--- SKIP' test.log; then
             echo "tests were skipped; every test must run in this job"
             exit 1
           fi
-      - name: Run the single-host script
-        run: sudo env "PATH=$PATH" scripts/e2e_remote.sh "$(hostname -I | awk '{print $1}')" ci
