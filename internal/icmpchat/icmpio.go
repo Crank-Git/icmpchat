@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"sync/atomic"
 	"time"
 
@@ -22,6 +23,14 @@ const (
 	replyTimeout      = 2 * time.Second // echo reply doubles as delivery ack
 	listenReadTimeout = 500 * time.Millisecond
 	readBufferSize    = 1500 // one IP packet (header + 1000-byte payload)
+
+	// listenerRecvBuffer is the socket buffer a listener asks for. A relay sends
+	// a member's whole queue at once, and the macOS default holds only a few
+	// full-size packets. The OS may grant less.
+	listenerRecvBuffer = 1 << 20
+
+	// drainLimit bounds how long a send spends discarding old replies.
+	drainLimit = 100 * time.Millisecond
 )
 
 var (
@@ -49,8 +58,15 @@ type Sender struct {
 // hosts). When the OS blocks that -- common on hardened Linux hosts that deny
 // SOCK_DGRAM ICMP even as root -- it falls back to a raw ip4:icmp socket,
 // which requires root. The returned Sender drives both paths identically.
+//
+// peerIP must be a plain IPv4 address. Anything else is an error: a nil address
+// would send to 0.0.0.0, which the local Linux kernel answers like a real peer.
 func NewSender(peerIP string) (*Sender, error) {
-	ip := net.ParseIP(peerIP)
+	addr, err := netip.ParseAddr(peerIP)
+	if err != nil || !addr.Is4() {
+		return nil, fmt.Errorf("%q is not an IPv4 address", peerIP)
+	}
+	ip := net.IP(addr.AsSlice())
 	conn, err := icmp.ListenPacket("udp4", "0.0.0.0")
 	if err == nil {
 		return &Sender{conn: conn, peer: &net.UDPAddr{IP: ip, Port: 0}}, nil
@@ -78,6 +94,7 @@ func (s *Sender) Send(payload []byte) bool {
 	if err != nil {
 		return false
 	}
+	s.drain()
 	for attempt := 0; attempt < 2; attempt++ {
 		var err error
 		if s.raw {
@@ -93,6 +110,20 @@ func (s *Sender) Send(payload []byte) bool {
 		}
 	}
 	return false
+}
+
+// drain discards replies that nobody waited for. Polls leave theirs unread, and
+// once those fill the socket buffer the kernel drops every new reply, including
+// the one the next Send waits for.
+func (s *Sender) drain() {
+	defer s.conn.SetReadDeadline(time.Time{})
+	buf := make([]byte, readBufferSize)
+	for end := time.Now().Add(drainLimit); time.Now().Before(end); {
+		_ = s.conn.SetReadDeadline(time.Now().Add(time.Millisecond))
+		if _, _, err := s.conn.ReadFrom(buf); err != nil {
+			return
+		}
+	}
 }
 
 // SendPoll writes one echo request carrying a poll header to the relay without
@@ -179,7 +210,7 @@ func (s *Sender) waitReply(payload []byte) bool {
 // Listener receives ICMP echo requests on a raw socket (needs root). When
 // relay is set, it also accepts messages forwarded by the relay at that IP.
 type Listener struct {
-	conn  *icmp.PacketConn
+	conn  *ipv4.PacketConn
 	peer  string // direct peer; packets from here are decoded as plain messages
 	relay string // relay IP; packets from here carry a relay routing header
 	key   []byte
@@ -189,8 +220,16 @@ type Listener struct {
 // NewListener opens a raw IPv4 ICMP socket bound to all interfaces. It fails
 // without root privileges. relay may be empty for direct (peer-only) use.
 func NewListener(peer string, relay string, key []byte) (*Listener, error) {
-	conn, err := icmp.ListenPacket("ip4:icmp", "0.0.0.0")
+	c, err := net.ListenPacket("ip4:icmp", "0.0.0.0")
 	if err != nil {
+		return nil, err
+	}
+	// Best effort: a smaller buffer still works, it only drops bursts sooner.
+	_ = c.(*net.IPConn).SetReadBuffer(listenerRecvBuffer)
+	conn := ipv4.NewPacketConn(c)
+	// SendReply answers from the address a request was sent to.
+	if err := conn.SetControlMessage(ipv4.FlagDst, true); err != nil {
+		c.Close()
 		return nil, err
 	}
 	return &Listener{conn: conn, peer: peer, relay: relay, key: key, reasm: newReassembler()}, nil
@@ -207,7 +246,7 @@ func (l *Listener) ReadNext() (string, string, bool, error) {
 	_ = l.conn.SetReadDeadline(time.Now().Add(listenReadTimeout))
 	defer l.conn.SetReadDeadline(time.Time{})
 	buf := make([]byte, readBufferSize)
-	n, raddr, err := l.conn.ReadFrom(buf)
+	n, _, raddr, err := l.conn.ReadFrom(buf)
 	if err != nil {
 		if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
 			return "", "", false, nil
@@ -229,62 +268,67 @@ func (l *Listener) ReadNext() (string, string, bool, error) {
 	return name, text, complete, nil
 }
 
-// ReadEchoRequest reads one raw packet and returns the source IP and the echo
-// request payload (ICMP data, IPv4 header stripped). Echo replies and non-echo
-// or undecodable-header packets yield ok=false so the caller can loop.
-func (l *Listener) ReadEchoRequest() (src net.IP, payload []byte, id, seq int, ok bool, err error) {
+// EchoRequest is one ICMP echo request received by a Listener.
+type EchoRequest struct {
+	Src     net.IP
+	Dst     net.IP // local address the request was sent to
+	ID, Seq int
+	Payload []byte
+}
+
+// ReadEchoRequest reads one raw packet and returns it as an echo request. It
+// returns nil for echo replies, non-echo or undecodable packets, and on a read
+// timeout, so the caller can loop.
+func (l *Listener) ReadEchoRequest() (*EchoRequest, error) {
 	_ = l.conn.SetReadDeadline(time.Now().Add(listenReadTimeout))
 	defer l.conn.SetReadDeadline(time.Time{})
 	buf := make([]byte, readBufferSize)
-	n, raddr, err := l.conn.ReadFrom(buf)
+	n, cm, raddr, err := l.conn.ReadFrom(buf)
 	if err != nil {
 		if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
-			return nil, nil, 0, 0, false, nil
+			return nil, nil
 		}
-		return nil, nil, 0, 0, false, err
+		return nil, err
 	}
 	ipAddr, ok := raddr.(*net.IPAddr)
 	if !ok {
-		return nil, nil, 0, 0, false, nil
+		return nil, nil
 	}
 	raw, err := stripIPHeader(buf[:n])
 	if err != nil {
-		return nil, nil, 0, 0, false, nil
+		return nil, nil
 	}
 	// parseEchoRequest is the guard: it accepts echo requests (type 8) but
 	// rejects echo replies (type 0) and anything else, so the relay never
 	// re-forwards the kernel's auto-acks of its own polls and messages.
-	payload, ok = parseEchoRequest(raw)
+	e, ok := parseEchoRequest(raw)
 	if !ok {
-		return nil, nil, 0, 0, false, nil
+		return nil, nil
 	}
-	rm, err := icmp.ParseMessage(1, raw)
-	if err != nil {
-		return nil, nil, 0, 0, false, nil
+	req := &EchoRequest{Src: ipAddr.IP, ID: e.ID, Seq: e.Seq, Payload: e.Data}
+	if cm != nil {
+		req.Dst = cm.Dst
 	}
-	e, ok := rm.Body.(*icmp.Echo)
-	if !ok {
-		return nil, nil, 0, 0, false, nil
-	}
-	return ipAddr.IP, payload, e.ID, e.Seq, true, nil
+	return req, nil
 }
 
-// SendReply writes one echo reply (type 0) to ip carrying payload. It uses the
-// raw ip4:icmp socket, which is required because ping (udp4) sockets can only
-// send echo requests; the relay delivers queued messages as echo replies so
-// clients that cannot receive echo requests (such as macOS) can still get them
-// on poll.
-func (l *Listener) SendReply(ip string, id, seq int, payload []byte) bool {
+// SendReply answers req with one echo reply (type 0) carrying payload. The reply
+// comes from the address req was sent to, because clients drop anything that
+// does not come from the relay address they were given. It uses the raw ip4:icmp
+// socket, which is required because ping (udp4) sockets can only send echo
+// requests; the relay delivers queued messages as echo replies so clients that
+// cannot receive echo requests (such as macOS) can still get them on poll.
+func (l *Listener) SendReply(req *EchoRequest, payload []byte) bool {
 	msg := icmp.Message{
 		Type: ipv4.ICMPTypeEchoReply,
 		Code: 0,
-		Body: &icmp.Echo{ID: id, Seq: seq, Data: payload},
+		Body: &icmp.Echo{ID: req.ID, Seq: req.Seq, Data: payload},
 	}
 	b, err := msg.Marshal(nil)
 	if err != nil {
 		return false
 	}
-	_, err = l.conn.WriteTo(b, &net.IPAddr{IP: net.ParseIP(ip)})
+	_, err = l.conn.WriteTo(b, &ipv4.ControlMessage{Src: req.Dst}, &net.IPAddr{IP: req.Src})
 	return err == nil
 }
 
@@ -354,10 +398,10 @@ func (l *Listener) handleRelayReply(rm *icmp.Message) (string, string, bool, boo
 }
 
 // parseEchoRequest validates a raw ICMP payload (IPv4 header already stripped)
-// and returns the echo request data. ok is false for echo replies (type 0) and
-// any non-echo or malformed message, so callers can loop past them. This is the
+// and returns the echo request. ok is false for echo replies (type 0) and any
+// non-echo or malformed message, so callers can loop past them. This is the
 // shared guard that keeps the relay from re-forwarding its own auto-acks.
-func parseEchoRequest(raw []byte) (payload []byte, ok bool) {
+func parseEchoRequest(raw []byte) (e *icmp.Echo, ok bool) {
 	rm, err := icmp.ParseMessage(1, raw)
 	if err != nil {
 		return nil, false
@@ -365,11 +409,8 @@ func parseEchoRequest(raw []byte) (payload []byte, ok bool) {
 	if rm.Type != ipv4.ICMPTypeEcho {
 		return nil, false
 	}
-	e, ok := rm.Body.(*icmp.Echo)
-	if !ok {
-		return nil, false
-	}
-	return e.Data, true
+	e, ok = rm.Body.(*icmp.Echo)
+	return e, ok
 }
 
 // stripIPHeader removes the leading IPv4 header when present. The header's

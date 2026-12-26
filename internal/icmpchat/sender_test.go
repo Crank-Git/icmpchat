@@ -123,3 +123,45 @@ func TestSendPollLoopback(t *testing.T) {
 		t.Fatalf("SendPoll failed to write poll to loopback")
 	}
 }
+
+// TestNewSenderRejectsBadAddress covers addresses that used to be accepted and
+// then sent to 0.0.0.0, or that never matched the source of a reply.
+func TestNewSenderRejectsBadAddress(t *testing.T) {
+	for _, addr := range []string{"", "192.168.1.300", "relay.example.com", "::1", "::ffff:127.0.0.1"} {
+		s, err := NewSender(addr)
+		if err == nil {
+			s.Close()
+			t.Errorf("NewSender(%q) succeeded, want an error", addr)
+		} else if !strings.Contains(err.Error(), "not an IPv4 address") {
+			t.Errorf("NewSender(%q) = %v, want a bad-address error", addr, err)
+		}
+	}
+}
+
+// TestSendAfterManyPolls verifies that unread poll replies, which fill the
+// socket buffer after a few idle minutes, do not cost the next message its ack.
+func TestSendAfterManyPolls(t *testing.T) {
+	s, err := NewSender("127.0.0.1")
+	if err != nil {
+		if isICMPPermissionErr(err) {
+			t.Skipf("ICMP sender socket unavailable: %v", err)
+		}
+		t.Fatalf("NewSender: %v", err)
+	}
+	defer s.Close()
+
+	poll, err := BuildPollHeader("demo")
+	if err != nil {
+		t.Fatalf("BuildPollHeader: %v", err)
+	}
+	for range 1000 {
+		s.SendPoll(poll)
+	}
+	start := time.Now()
+	if !s.Send([]byte("ICHT after polls")) {
+		t.Fatal("Send got no ack")
+	}
+	if took := time.Since(start); took >= replyTimeout {
+		t.Fatalf("Send took %v, so the first ack was lost", took)
+	}
+}

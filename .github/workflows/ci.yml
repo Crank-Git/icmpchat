@@ -95,3 +95,17 @@ jobs:
             echo "tests were skipped; every test must run in this job"
             exit 1
           fi
+
+  # A Mac receives through the relay, on a raw socket that needs root.
+  macos-receive:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+      - name: Run the relay delivery test as root
+        run: |
+          set -o pipefail
+          sudo env "PATH=$PATH" go test ./cmd/relay -run TestRelayDeliveryOverSockets -count=1 -v | tee test.log
+          ! grep -e '--- SKIP' test.log

@@ -16,7 +16,8 @@ crafted by hand.
 Listens on a raw IPv4 ICMP socket (`"ip4:icmp"`) and filters echo requests
 (type 8) whose payload starts with the 4-byte magic `ICHT` and whose source is
 the peer. The IP header (delivered first on both macOS and Linux) is stripped
-using the IHL field. Echo replies (type 0) and non-peer packets are ignored.
+using the IHL field. This works on Linux only: the macOS kernel answers echo
+requests itself and never passes them to raw sockets. Echo replies (type 0) and non-peer packets are ignored.
 
 ## Wire format (ICMP payload, big-endian)
 
@@ -24,7 +25,7 @@ using the IHL field. Echo replies (type 0) and non-peer packets are ignored.
 magic[4]="ICHT" ver[1] flags[1] msgid[4] chunkIdx[1] chunkCnt[1] nameLen[1] name text
 ```
 
-With `--key`, everything after the 5-byte header (`magic` + `ver`) is sealed with
+With a key, everything after the 5-byte header (`magic` + `ver`) is sealed with
 AES-256-GCM and a random 12-byte nonce is prepended; the visible header lets the
 listener filter without the key.
 
@@ -34,8 +35,9 @@ by the receiver in `chunkIdx` order.
 
 ## Encryption
 
-`--key` derives a 32-byte key via `SHA-256(passphrase)` and seals the payload with
-AES-256-GCM (stdlib `crypto/cipher`). Ciphertext that fails authentication (wrong
+The passphrase (`--key-file` or `--key`) becomes a 32-byte key via
+`SHA-256(passphrase)`, which seals the payload with AES-256-GCM (stdlib
+`crypto/cipher`). Ciphertext that fails authentication (wrong
 key or tampering) is dropped silently.
 
 ## Relay
@@ -53,14 +55,15 @@ How it works:
   the member's TTL) and a request to drain anything queued since the last poll.
 - The relay drains each member's queue and delivers the messages as ICMP echo
   **replies** (type 0), re-wrapped in a relay header with the deliver flag set
-  and copied from the poll's ICMP id/seq. Queued messages go out oldest first,
+  and copied from the poll's ICMP id/seq. Replies come from the address the
+  poll was sent to, so a relay host may have several addresses. Queued messages go out oldest first,
   and each is delivered exactly once. The relay never crafts echo requests; it
   only answers a poll with a queued message.
 - Members that go quiet are pruned after a configurable TTL.
 
 This pull model is what makes relay mode work on macOS. The kernel answers echo
 requests itself and never passes them to raw sockets, so a macOS client cannot
-receive relay chat as echo requests. Echo **replies** (type 0), however, do reach
+receive relay chat as echo requests, and a Mac cannot run the relay. Echo **replies** (type 0), however, do reach
 macOS raw sockets, so the relay delivers queued messages that way. Direct
 `--peer` mode is unchanged and keeps the same macOS receive limitation.
 

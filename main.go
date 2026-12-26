@@ -2,10 +2,14 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
+	"strconv"
+	"strings"
 	"time"
+	"unicode"
 
 	"icmpchat/internal/icmpchat"
 )
@@ -19,14 +23,15 @@ type incomingMsg struct {
 func main() {
 	peer := flag.String("peer", "", "peer IP address (required for direct mode)")
 	name := flag.String("name", "anon", "your display name")
-	keyPass := flag.String("key", "", "optional passphrase for payload encryption")
+	keyPass := flag.String("key", "", "passphrase for payload encryption; other local users can see it, so prefer --key-file")
+	keyFile := flag.String("key-file", "", "file holding the passphrase for payload encryption")
 	relay := flag.String("relay", "", "relay server IP; when set, messages are routed through it for one-to-many chat")
 	room := flag.String("room", "lobby", "chat room to join when relaying")
 	verbose := flag.Bool("verbose", false, "log poll keepalive activity to stderr (relay mode)")
 	flag.Parse()
 
 	if *peer == "" && *relay == "" {
-		fmt.Fprintln(os.Stderr, "usage: icmpchat [--peer <ip> | --relay <ip>] [--name <nick>] [--room <name>] [--key <passphrase>]")
+		fmt.Fprintln(os.Stderr, "usage: icmpchat [--peer <ip> | --relay <ip>] [--name <nick>] [--room <name>] [--key-file <path> | --key <passphrase>]")
 		os.Exit(2)
 	}
 	if *peer != "" && *relay != "" {
@@ -34,9 +39,24 @@ func main() {
 		os.Exit(2)
 	}
 
+	if *relay != "" && *room == "" {
+		fmt.Fprintln(os.Stderr, "icmpchat: --room must not be empty")
+		os.Exit(2)
+	}
+
+	given := map[string]bool{}
+	flag.Visit(func(f *flag.Flag) { given[f.Name] = true })
+	passphrase, err := loadPassphrase(given["key"], given["key-file"], *keyPass, *keyFile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "icmpchat: %v\n", err)
+		os.Exit(2)
+	}
+	if given["key"] {
+		fmt.Fprintln(os.Stderr, "warning: other users on this machine can see --key in the process list; use --key-file instead")
+	}
 	var key []byte
-	if *keyPass != "" {
-		key = icmpchat.NewKey(*keyPass)
+	if passphrase != "" {
+		key = icmpchat.NewKey(passphrase)
 	}
 
 	// overhead is the relay routing header added in front of each chunk when
@@ -179,8 +199,51 @@ func listenLoop(l *icmpchat.Listener, incoming chan<- incomingMsg) {
 // printIncoming renders a received message on its own line above the prompt.
 func printIncoming(msg incomingMsg) {
 	ts := time.Now().Format("15:04:05")
-	fmt.Printf("\n%s %s: %s\n", ts, msg.Name, msg.Text)
+	fmt.Printf("\n%s %s: %s\n", ts, printable(msg.Name), printable(msg.Text))
 	fmt.Print("> ")
+}
+
+// printable escapes the characters in received text that could control the
+// terminal or fake another line of chat: control characters (such as newline and
+// ESC), and invisible ones such as text-direction overrides. Tabs stay, as do
+// the joiners that emoji and some scripts need.
+func printable(s string) string {
+	var sb strings.Builder
+	for _, r := range s {
+		if unicode.IsGraphic(r) || r == '\t' || r == '\u200c' || r == '\u200d' {
+			sb.WriteRune(r)
+			continue
+		}
+		q := strconv.QuoteRuneToASCII(r)
+		sb.WriteString(q[1 : len(q)-1]) // without the quotes
+	}
+	return sb.String()
+}
+
+// loadPassphrase returns the passphrase from --key or --key-file, or "" when
+// neither was given. A flag that was given but yields no passphrase is an error,
+// so an unset shell variable cannot silently turn encryption off.
+func loadPassphrase(keyGiven, fileGiven bool, key, keyFile string) (string, error) {
+	switch {
+	case keyGiven && fileGiven:
+		return "", errors.New("--key and --key-file are mutually exclusive; pass only one")
+	case keyGiven:
+		if key == "" {
+			return "", errors.New("--key must not be empty")
+		}
+		return key, nil
+	case fileGiven:
+		b, err := os.ReadFile(keyFile)
+		if err != nil {
+			return "", fmt.Errorf("cannot read --key-file: %w", err)
+		}
+		pass := trimLineEndings(string(b))
+		if pass == "" {
+			return "", fmt.Errorf("--key-file %q is empty", keyFile)
+		}
+		return pass, nil
+	}
+	return "", nil
 }
 
 // sendLine encodes and transmits one chat message, chunking long text, and

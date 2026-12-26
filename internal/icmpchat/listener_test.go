@@ -171,12 +171,12 @@ func echoReplyRaw(data []byte) []byte {
 // forwards. Accepting replies let the relay re-forward its own output forever.
 func TestParseEchoRequestRejectsEchoReplies(t *testing.T) {
 	req := echoRequestRaw([]byte("ICHT\x01\x00\x00\x00\x00\x00\x00\x00hi"))
-	payload, ok := parseEchoRequest(req)
+	e, ok := parseEchoRequest(req)
 	if !ok {
 		t.Fatalf("echo request rejected")
 	}
-	if !bytes.HasPrefix(payload, []byte("ICHT")) {
-		t.Fatalf("payload = %q, want it to start with ICHT magic", payload)
+	if !bytes.HasPrefix(e.Data, []byte("ICHT")) {
+		t.Fatalf("payload = %q, want it to start with ICHT magic", e.Data)
 	}
 
 	// An echo reply must be rejected (this is what previously looped).

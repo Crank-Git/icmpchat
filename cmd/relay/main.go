@@ -4,7 +4,8 @@
 // relay with --relay; the relay delivers each message to every other member of
 // the room.
 //
-// The relay needs a raw ICMP socket, so run it with sudo:
+// The relay must run on Linux: other kernels answer echo requests themselves and
+// never pass them to a program. It needs a raw ICMP socket, so run it with sudo:
 //
 //	sudo relay --addr 192.0.2.1
 //
@@ -18,6 +19,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"runtime"
 	"sync"
 	"time"
 
@@ -30,6 +32,11 @@ func main() {
 	pruneEvery := flag.Duration("prune-every", 30*time.Second, "how often to drop inactive members")
 	verbose := flag.Bool("verbose", false, "log forwarded messages and poll drains to stderr")
 	flag.Parse()
+
+	if runtime.GOOS != "linux" {
+		fmt.Fprintf(os.Stderr, "relay: must run on Linux; the %s kernel answers clients' packets itself, so the relay would never see them\n", runtime.GOOS)
+		os.Exit(1)
+	}
 
 	l, err := icmpchat.NewListener("", "", nil)
 	if err != nil {
@@ -53,10 +60,11 @@ func main() {
 	go r.pruneLoop(*ttl, *pruneEvery)
 
 	for {
-		src, payload, id, seq, ok, err := l.ReadEchoRequest()
-		if err != nil || !ok {
+		req, err := l.ReadEchoRequest()
+		if err != nil || req == nil {
 			continue
 		}
+		src, payload := req.Src.String(), req.Payload
 		if *verbose {
 			flags := byte(0)
 			if len(payload) > 5 {
@@ -68,13 +76,13 @@ func main() {
 			}
 			fmt.Fprintf(os.Stderr, "relay: recv src=%s len=%d flags=0x%02x first=%q\n", src, len(payload), flags, h)
 		}
-		res := r.route(src.String(), payload)
+		res := r.route(src, payload)
 		if res.room == "" {
 			continue
 		}
 		if res.isPoll {
 			// A poll joins/refreshes the room and asks for anything queued.
-			r.deliverPoll(l, src.String(), res.room, id, seq, *verbose)
+			r.deliverPoll(l, req, res.room, *verbose)
 			continue
 		}
 		// A message queues for every other member; delivery happens on their
@@ -174,10 +182,11 @@ func (r *rooms) drain(room, ip string) [][]byte {
 }
 
 // deliverPoll drains a poller's queued messages and sends each as an echo reply
-// (type 0) carrying the relayFlag|deliverFlag header, copying the poll's ICMP id
-// and seq. It is how the relay delivers queued messages to clients, including
-// those that cannot receive echo requests (such as macOS).
-func (r *rooms) deliverPoll(l *icmpchat.Listener, src, room string, id, seq int, verbose bool) {
+// (type 0) to the poll, carrying the relayFlag|deliverFlag header. It is how the
+// relay delivers queued messages to clients, including those that cannot receive
+// echo requests (such as macOS).
+func (r *rooms) deliverPoll(l *icmpchat.Listener, poll *icmpchat.EchoRequest, room string, verbose bool) {
+	src := poll.Src.String()
 	msgs := r.drain(room, src)
 	if verbose {
 		fmt.Fprintf(os.Stderr, "relay: poll from %s (room %q) delivered %d message(s)\n", src, room, len(msgs))
@@ -193,7 +202,7 @@ func (r *rooms) deliverPoll(l *icmpchat.Listener, src, room string, id, seq int,
 		out := make([]byte, 0, len(header)+len(cp))
 		out = append(out, header...)
 		out = append(out, cp...)
-		if !l.SendReply(src, id, seq, out) {
+		if !l.SendReply(poll, out) {
 			if verbose {
 				fmt.Fprintf(os.Stderr, "relay: deliver to %s failed\n", src)
 			}

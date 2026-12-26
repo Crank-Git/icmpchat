@@ -1,6 +1,7 @@
 package main
 
 import (
+	"net"
 	"runtime"
 	"strings"
 	"testing"
@@ -129,7 +130,9 @@ func TestRelayDeliveryOverSockets(t *testing.T) {
 			for _, cp := range encodeChunks(t, "alice", tc.text, room, tc.key) {
 				r.queue(room, relayE2EIP, cp)
 			}
-			r.deliverPoll(relayL, relayE2EIP, room, 0x4242, 7, false)
+			ip := net.ParseIP(relayE2EIP)
+			poll := &icmpchat.EchoRequest{Src: ip, Dst: ip, ID: 0x4242, Seq: 7}
+			r.deliverPoll(relayL, poll, room, false)
 
 			name, text, ok := receiveRelayed(t, bListener, time.Now().Add(5*time.Second))
 			if !ok {
@@ -203,14 +206,14 @@ func TestRelayFullRoundTripOverSockets(t *testing.T) {
 			// and route() classifies it as forwardable, then queues it.
 			queued := 0
 			for queued < len(pkts) && time.Now().Before(deadline) {
-				src, payload, _, _, ok, err := relayL.ReadEchoRequest()
+				req, err := relayL.ReadEchoRequest()
 				if err != nil {
 					t.Fatalf("relay ReadEchoRequest: %v", err)
 				}
-				if !ok {
+				if req == nil {
 					continue
 				}
-				res := r.route(src.String(), payload)
+				res := r.route(req.Src.String(), req.Payload)
 				if res.room == "" || res.isPoll {
 					continue
 				}
@@ -231,18 +234,18 @@ func TestRelayFullRoundTripOverSockets(t *testing.T) {
 			}
 			delivered := false
 			for !delivered && time.Now().Before(deadline) {
-				src, payload, id, seq, ok, err := relayL.ReadEchoRequest()
+				req, err := relayL.ReadEchoRequest()
 				if err != nil {
 					t.Fatalf("relay ReadEchoRequest (poll): %v", err)
 				}
-				if !ok {
+				if req == nil {
 					continue
 				}
-				res := r.route(src.String(), payload)
+				res := r.route(req.Src.String(), req.Payload)
 				if !res.isPoll {
 					continue
 				}
-				r.deliverPoll(relayL, src.String(), res.room, id, seq, false)
+				r.deliverPoll(relayL, req, res.room, false)
 				delivered = true
 			}
 			if !delivered {
@@ -258,5 +261,60 @@ func TestRelayFullRoundTripOverSockets(t *testing.T) {
 				t.Fatalf("round-trip mismatch: name=%q textlen=%d want name=alice textlen=%d", name, len(text), len(tc.text))
 			}
 		})
+	}
+}
+
+// TestRelayRepliesFromPolledAddress covers a relay host with several addresses.
+// The client is given 127.0.0.2, while the kernel would answer a poll from
+// 127.0.0.1 by default, and the client drops anything that does not come from
+// the address it was given.
+//
+// The two addresses also prove that deliveries are echo replies: were they echo
+// requests, the kernel would answer them from 127.0.0.1.
+func TestRelayRepliesFromPolledAddress(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("needs a relay on Linux")
+	}
+	const relayIP, room = "127.0.0.2", "e2e"
+	relayL, err := icmpchat.NewListener("", "", nil)
+	if err != nil {
+		t.Skipf("relay raw ICMP socket unavailable (need root): %v", err)
+	}
+	defer relayL.Close()
+	client, err := icmpchat.NewListener("", relayIP, nil)
+	if err != nil {
+		t.Fatalf("client NewListener: %v", err)
+	}
+	defer client.Close()
+	sender, err := icmpchat.NewSender(relayIP)
+	if err != nil {
+		t.Fatalf("NewSender: %v", err)
+	}
+	defer sender.Close()
+
+	r := &rooms{members: map[string]map[string]time.Time{}, queues: map[string]map[string][][]byte{}}
+	for _, cp := range encodeChunks(t, "alice", "hi", room, nil) {
+		r.queue(room, relayE2EIP, cp)
+	}
+	if !sender.SendPoll(makePoll(t, room)) {
+		t.Fatal("SendPoll failed")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		req, err := relayL.ReadEchoRequest()
+		if err != nil {
+			t.Fatalf("ReadEchoRequest: %v", err)
+		}
+		if req == nil {
+			continue
+		}
+		if got := req.Dst.String(); got != relayIP {
+			t.Fatalf("poll destination = %s, want %s", got, relayIP)
+		}
+		r.deliverPoll(relayL, req, room, false)
+		break
+	}
+	if name, text, ok := receiveRelayed(t, client, deadline); !ok || name != "alice" || text != "hi" {
+		t.Fatalf("received %q from %q (ok=%v), want hi from alice", text, name, ok)
 	}
 }

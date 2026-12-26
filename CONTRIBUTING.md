@@ -8,8 +8,8 @@
   - `go vet`
   - `go build ./...` and `go test ./...` across both platforms
   - the e2e suite
-  - every test as root on Linux, which is the only job that covers the relay and
-    raw-socket paths
+  - every test as root on Linux, which is the only job that covers the relay
+  - the relay delivery test as root on macOS, which covers how a Mac receives
 
 Work is merged to `dev`, validated, then merged to `main`.
 
