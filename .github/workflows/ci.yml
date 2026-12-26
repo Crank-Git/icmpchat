@@ -90,7 +90,9 @@ jobs:
         run: |
           set -o pipefail
           sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
-          sudo env "PATH=$PATH" go test ./... -count=1 -v | tee test.log
+          # -p 1: raw sockets see all loopback traffic, so packages running in
+          # parallel would flood each other.
+          sudo env "PATH=$PATH" go test ./... -p 1 -count=1 -v | tee test.log
           if grep -e '--- SKIP' test.log; then
             echo "tests were skipped; every test must run in this job"
             exit 1
