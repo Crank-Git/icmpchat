@@ -22,8 +22,11 @@ cannot be opened (non-root on Linux). The relay end-to-end tests skip without
 root. To run everything, use root on Linux:
 
 ```sh
-sudo env "PATH=$PATH" go test ./... -count=1 -v
+sudo env "PATH=$PATH" go test ./... -p 1 -count=1 -v
 ```
+
+`-p 1` runs one package at a time. Raw sockets see all loopback traffic, so
+packages running in parallel would flood each other.
 
 CI does this in the `e2e-root` job, which also fails if any test skips.
 
