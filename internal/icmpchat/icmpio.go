@@ -83,8 +83,43 @@ func (s *Sender) Close() {
 }
 
 // Send writes one echo request carrying payload and returns true when the
-// matching echo reply arrives within replyTimeout, retrying once.
+// matching echo reply arrives within replyTimeout, retrying once. The reply
+// comes from the peer's kernel.
 func (s *Sender) Send(payload []byte) bool {
+	return s.sendAndWait(payload, func(reply []byte) bool { return bytes.Equal(reply, payload) })
+}
+
+// Reasons for SendRelay to fail.
+var (
+	ErrNoAnswer = errors.New("no answer from the relay")
+	ErrNobody   = errors.New("nobody else is in the room")
+)
+
+// SendRelay posts one chat payload to the client's room and returns nil when the
+// relay confirms it queued the message. The kernel of the relay's host also
+// answers, but that says nothing about the relay, so it does not count.
+func (s *Sender) SendRelay(c *RelayClient, chatPayload []byte) error {
+	h := c.message()
+	queued, nobody := h, h
+	queued.Kind, nobody.Kind = RelayAck, RelayNobody
+	result := ErrNoAnswer
+	s.sendAndWait(h.Wrap(chatPayload), func(reply []byte) bool {
+		switch got, _, _ := ParseRelay(reply); got {
+		case queued:
+			result = nil
+		case nobody:
+			result = ErrNobody
+		default:
+			return false
+		}
+		return true
+	})
+	return result
+}
+
+// sendAndWait writes one echo request carrying payload and returns true when an
+// echo reply that isAck accepts arrives within replyTimeout, retrying once.
+func (s *Sender) sendAndWait(payload []byte, isAck func(reply []byte) bool) bool {
 	msg := icmp.Message{
 		Type: ipv4.ICMPTypeEcho,
 		Code: 0,
@@ -105,7 +140,7 @@ func (s *Sender) Send(payload []byte) bool {
 		if err != nil {
 			return false
 		}
-		if s.waitReply(payload) {
+		if s.waitReply(isAck) {
 			return true
 		}
 	}
@@ -126,13 +161,14 @@ func (s *Sender) drain() {
 	}
 }
 
-// SendPoll writes one echo request carrying a poll header to the relay without
-// waiting for a reply. A poll is a keepalive: it joins the room and asks the
-// relay to drain any messages queued since the last poll as an echo reply.
+// SendPoll writes one echo request carrying a poll to the relay without waiting
+// for a reply. A poll joins the room or keeps the client in it, confirms the
+// deliveries received so far, and asks for the next ones as echo replies.
 // Writing only (never reading) keeps the poll off the receive path, so it can
 // not swallow a delivery. The kernel's auto-ack of the poll is harmless because
-// the listener ignores replies without the deliver bit.
-func (s *Sender) SendPoll(payload []byte) bool {
+// the listener only accepts deliveries.
+func (s *Sender) SendPoll(c *RelayClient) bool {
+	payload := c.poll().Wrap(nil)
 	msg := icmp.Message{
 		Type: ipv4.ICMPTypeEcho,
 		Code: 0,
@@ -176,9 +212,9 @@ func (s *Sender) SendRaw(ip string, payload []byte) bool {
 	return err == nil
 }
 
-// waitReply reads until the echo reply carrying payload arrives or the
-// deadline passes, then clears the deadline so the socket can be reused.
-func (s *Sender) waitReply(payload []byte) bool {
+// waitReply reads until an echo reply that isAck accepts arrives or the deadline
+// passes, then clears the deadline so the socket can be reused.
+func (s *Sender) waitReply(isAck func(reply []byte) bool) bool {
 	_ = s.conn.SetReadDeadline(time.Now().Add(replyTimeout))
 	defer s.conn.SetReadDeadline(time.Time{})
 	buf := make([]byte, readBufferSize)
@@ -201,25 +237,33 @@ func (s *Sender) waitReply(payload []byte) bool {
 		if !ok {
 			continue
 		}
-		if bytes.Equal(e.Data, payload) {
+		if isAck(e.Data) {
 			return true
 		}
 	}
 }
 
-// Listener receives ICMP echo requests on a raw socket (needs root). When
-// relay is set, it also accepts messages forwarded by the relay at that IP.
+// DroppedError reports a message that was dropped for a reason the user can do
+// something about. It may contain text from the sender.
+type DroppedError string
+
+func (e DroppedError) Error() string { return string(e) }
+
+// Listener receives ICMP echo requests on a raw socket (needs root). When relay
+// is set, it receives the deliveries of the relay at that IP instead.
 type Listener struct {
 	conn  *ipv4.PacketConn
 	peer  string // direct peer; packets from here are decoded as plain messages
-	relay string // relay IP; packets from here carry a relay routing header
+	relay string // relay IP; packets from here carry a relay header
+	room  *RelayClient
 	key   []byte
 	reasm *reassembler
 }
 
 // NewListener opens a raw IPv4 ICMP socket bound to all interfaces. It fails
-// without root privileges. relay may be empty for direct (peer-only) use.
-func NewListener(peer string, relay string, key []byte) (*Listener, error) {
+// without root privileges. relay and room are for relay clients only, and are ""
+// and nil otherwise.
+func NewListener(peer, relay string, room *RelayClient, key []byte) (*Listener, error) {
 	c, err := net.ListenPacket("ip4:icmp", "0.0.0.0")
 	if err != nil {
 		return nil, err
@@ -232,16 +276,23 @@ func NewListener(peer string, relay string, key []byte) (*Listener, error) {
 		c.Close()
 		return nil, err
 	}
-	return &Listener{conn: conn, peer: peer, relay: relay, key: key, reasm: newReassembler()}, nil
+	return &Listener{conn: conn, peer: peer, relay: relay, room: room, key: key, reasm: newReassembler()}, nil
 }
 
 func (l *Listener) Close() {
 	_ = l.conn.Close()
 }
 
+// IgnoreMessage makes the listener drop the message with this id. A relay client
+// calls it for its own messages, which only come back to it when replayed.
+func (l *Listener) IgnoreMessage(id uint64) {
+	l.reasm.markSeen(id)
+}
+
 // ReadNext reads one raw packet and returns (name, text, complete, err). It
 // returns complete=true when a full message arrived; ignored or undecodable
-// packets yield (,,false,nil) so the caller can loop.
+// packets yield (,,false,nil) so the caller can loop. The error is a
+// DroppedError when the user should hear about a dropped message.
 func (l *Listener) ReadNext() (string, string, bool, error) {
 	_ = l.conn.SetReadDeadline(time.Now().Add(listenReadTimeout))
 	defer l.conn.SetReadDeadline(time.Time{})
@@ -261,6 +312,9 @@ func (l *Listener) ReadNext() (string, string, bool, error) {
 		return "", "", false, nil
 	}
 	name, text, complete, dropped, perr := l.handlePacket(ipAddr.IP, buf[:n])
+	if _, ok := perr.(DroppedError); ok {
+		return "", "", false, perr
+	}
 	if dropped || perr != nil {
 		// Drop ignored, undecodable, or errored packets silently.
 		return "", "", false, nil
@@ -335,7 +389,7 @@ func (l *Listener) SendReply(req *EchoRequest, payload []byte) bool {
 // handlePacket processes one raw IPv4/ICMP packet. It returns (name, text,
 // complete, dropped, err): complete is true only when a full message arrived;
 // dropped is true for ignored/undecodable packets; err is non-nil only for
-// structural failures like a malformed IP header.
+// structural failures like a malformed IP header, or as a DroppedError.
 func (l *Listener) handlePacket(src net.IP, pkt []byte) (name, text string, complete, dropped bool, err error) {
 	// In direct mode accept only the peer; in relay mode accept only the relay.
 	// l.peer is empty when relaying, so a bare `src != l.peer` would drop every
@@ -368,30 +422,41 @@ func (l *Listener) handleDirectMessage(rm *icmp.Message) (string, string, bool, 
 		// else (in particular the kernel's echo-back of our own sends).
 		return "", "", false, true, nil
 	}
-	msg, err := decode(e.Data, l.key)
-	if err != nil {
-		return "", "", false, true, nil
+	if IsOldVersion(e.Data) {
+		return "", "", false, true, DroppedError("dropped a message: the peer runs an older icmpchat and needs to upgrade")
 	}
-	text, complete := l.reasm.Add(msg)
-	return msg.Name, text, complete, false, nil
+	return l.handleChat(e.Data, "")
 }
 
 // handleRelayReply decodes a relay-mode delivery: an echo reply (type 0) from
 // the relay carrying a queued chat payload. Everything else from the relay is
-// ignored, including the kernel's echo-back of our own polls and messages, which
-// are replies too but carry no deliverFlag.
+// ignored: acks, deliveries to other clients on this host, and the kernel's
+// echo-back of our own polls and messages.
 func (l *Listener) handleRelayReply(rm *icmp.Message) (string, string, bool, bool, error) {
 	e, ok := rm.Body.(*icmp.Echo)
 	if !ok || rm.Type != ipv4.ICMPTypeEchoReply {
 		return "", "", false, true, nil
 	}
-	chatPayload, ok := ParseDeliver(e.Data)
-	if !ok {
+	h, chatPayload, ok := ParseRelay(e.Data)
+	if !ok || !l.room.accept(h) {
 		return "", "", false, true, nil
 	}
-	msg, err := decode(chatPayload, l.key)
+	return l.handleChat(chatPayload, h.Room)
+}
+
+// handleChat decodes one chat payload and adds it to its message.
+func (l *Listener) handleChat(payload []byte, room string) (string, string, bool, bool, error) {
+	msg, err := decode(payload, room, l.key)
 	if err != nil {
 		return "", "", false, true, nil
+	}
+	// The time only means something when it is sealed.
+	if l.key != nil {
+		if off := time.Since(msg.Time).Abs(); off > MaxClockSkew {
+			return "", "", false, true, DroppedError(fmt.Sprintf(
+				"dropped a message from %s dated %v away from this clock: check both clocks, or it was replayed",
+				msg.Name, off.Round(time.Second)))
+		}
 	}
 	text, complete := l.reasm.Add(msg)
 	return msg.Name, text, complete, false, nil

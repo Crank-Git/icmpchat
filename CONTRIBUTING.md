@@ -28,6 +28,7 @@ icmpchat/
 ├── internal/
 │   └── icmpchat/           # shared client+relay protocol/socket package
 │       ├── proto.go        # wire format, chunking, crypto, reassembly
+│       ├── relay.go        # relay packet header, client side of delivery
 │       ├── icmpio.go       # sender + listener socket helpers
 │       ├── relay_proto_test.go
 │       └── (moved tests: proto, icmpio, listener, sender, integration)
