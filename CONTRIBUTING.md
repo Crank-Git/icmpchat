@@ -8,6 +8,8 @@
   - `go vet`
   - `go build ./...` and `go test ./...` across both platforms
   - the e2e suite
+  - every test as root on Linux, which is the only job that covers the relay
+  - the relay delivery test as root on macOS, which covers how a Mac receives
 
 Work is merged to `dev`, validated, then merged to `main`.
 
@@ -21,10 +23,12 @@ icmpchat/
 ├── cmd/
 │   └── relay/              # relay server (one-to-many chat)
 │       ├── main.go
-│       └── relay_test.go
+│       ├── relay_test.go
+│       └── relay_e2e_test.go   # real sockets (needs root)
 ├── internal/
 │   └── icmpchat/           # shared client+relay protocol/socket package
 │       ├── proto.go        # wire format, chunking, crypto, reassembly
+│       ├── relay.go        # relay packet header, client side of delivery
 │       ├── icmpio.go       # sender + listener socket helpers
 │       ├── relay_proto_test.go
 │       └── (moved tests: proto, icmpio, listener, sender, integration)

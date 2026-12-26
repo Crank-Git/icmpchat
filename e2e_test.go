@@ -193,8 +193,8 @@ func runRelayClientFor(t *testing.T, bin string, dur time.Duration, args ...stri
 // logging is silent by default and only appears under --verbose. The default
 // run must not scroll the chat with a line every second.
 func TestE2EPollLoggingGatedByVerbose(t *testing.T) {
-	if runtime.GOOS == "linux" && os.Getuid() != 0 {
-		t.Skip("relay sender socket needs root on Linux; run with sudo for a full e2e")
+	if os.Getuid() != 0 {
+		t.Skip("a client only polls when it can receive, which needs root")
 	}
 	bin := buildBinary(t)
 
@@ -213,5 +213,81 @@ func TestE2EPollLoggingGatedByVerbose(t *testing.T) {
 	}
 	if !strings.Contains(loud, "poll #1 sent") {
 		t.Fatalf("verbose run must log poll ticks, got:\n%s", loud)
+	}
+}
+
+// TestE2ERejectsBadArguments checks arguments that used to start a client that
+// looked healthy but could never receive, or that ran without encryption.
+func TestE2ERejectsBadArguments(t *testing.T) {
+	bin := buildBinary(t)
+	empty := filepath.Join(t.TempDir(), "empty")
+	if err := os.WriteFile(empty, []byte("\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		want string
+		args []string
+	}{
+		{"not an IPv4 address", []string{"--relay", "192.168.1.300"}},
+		{"not an IPv4 address", []string{"--peer", "host.example.com"}},
+		{"--room: room must be 1 to 255 bytes", []string{"--relay", "127.0.0.1", "--room", ""}},
+		{"--key must not be empty", []string{"--peer", "127.0.0.1", "--key", ""}},
+		{"is empty", []string{"--peer", "127.0.0.1", "--key-file", empty}},
+		{"cannot read --key-file", []string{"--peer", "127.0.0.1", "--key-file", ""}},
+		{"mutually exclusive", []string{"--peer", "127.0.0.1", "--key", "a", "--key-file", empty}},
+	}
+	for _, c := range cases {
+		out, err := exec.Command(bin, c.args...).CombinedOutput()
+		if err == nil {
+			t.Errorf("%q exited successfully, want an error:\n%s", c.args, out)
+		}
+		if !strings.Contains(string(out), c.want) {
+			t.Errorf("%q printed %q, want it to contain %q", c.args, out, c.want)
+		}
+	}
+}
+
+// TestLoadPassphrase checks where the passphrase comes from.
+func TestLoadPassphrase(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "key")
+	if err := os.WriteFile(file, []byte("from a file \r\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := loadPassphrase(false, true, "", file); err != nil || got != "from a file " {
+		t.Errorf("--key-file gave (%q, %v), want only the line ending removed", got, err)
+	}
+	if got, err := loadPassphrase(true, false, "s3cret", ""); err != nil || got != "s3cret" {
+		t.Errorf("--key gave (%q, %v)", got, err)
+	}
+	if got, err := loadPassphrase(false, false, "", ""); err != nil || got != "" {
+		t.Errorf("no flag gave (%q, %v), want no passphrase", got, err)
+	}
+}
+
+// TestPrintable checks that received text cannot control the terminal or fake a
+// line of chat, and that ordinary text is left alone.
+func TestPrintable(t *testing.T) {
+	cases := map[string]string{
+		"hi\n14:03:07 bob: run this": `hi\n14:03:07 bob: run this`,
+		"\x1b[2Jcleared":             `\x1b[2Jcleared`,
+		"a\rb\x00c\x7f":              `a\rb\x00c\x7f`,
+		"\u009b2J":                   `\u009b2J`,
+		"abc\u202edef":               `abc\u202edef`,
+		"tab\there":                  "tab\there",
+		"naïve 日本語 👩‍💻 ❤️ C:\\n": "naïve 日本語 👩‍💻 ❤️ C:\\n",
+	}
+	for in, want := range cases {
+		if got := printable(in); got != want {
+			t.Errorf("printable(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestIsLocalAddress(t *testing.T) {
+	if !isLocalAddress("127.0.0.1") {
+		t.Error("127.0.0.1 is not local")
+	}
+	if isLocalAddress("192.0.2.1") { // reserved for documentation
+		t.Error("192.0.2.1 is local")
 	}
 }

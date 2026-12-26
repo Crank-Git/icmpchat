@@ -71,3 +71,43 @@ jobs:
           go-version: "1.26"
       - name: Run end-to-end tests
         run: go test -run 'TestE2E' ./... -count=1 -v
+
+  # The relay and raw-socket tests skip without root, and the receive path only
+  # works on Linux, so run everything as root there. A skip means a socket path
+  # went untested, so it fails the job.
+  e2e-root:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+      # The runner disables unprivileged ICMP sockets, so this covers the
+      # sender's raw-socket fallback.
+      - name: Run the single-host script
+        run: sudo env "PATH=$PATH" scripts/e2e_remote.sh "$(hostname -I | awk '{print $1}')" ci
+      - name: Run all tests as root
+        run: |
+          set -o pipefail
+          sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
+          # -p 1: raw sockets see all loopback traffic, so packages running in
+          # parallel would flood each other.
+          sudo env "PATH=$PATH" go test ./... -p 1 -count=1 -v | tee test.log
+          if grep -e '--- SKIP' test.log; then
+            echo "tests were skipped; every test must run in this job"
+            exit 1
+          fi
+
+  # A Mac receives through the relay, on a raw socket that needs root.
+  macos-receive:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+      - name: Run the relay delivery test as root
+        run: |
+          set -o pipefail
+          sudo env "PATH=$PATH" go test ./cmd/relay -run TestRelayDeliveryOverSockets -count=1 -v | tee test.log
+          ! grep -e '--- SKIP' test.log

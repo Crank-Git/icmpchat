@@ -6,7 +6,7 @@ import (
 )
 
 // chunkMsg is a small helper for building one chunk of a multi-chunk message.
-func chunkMsg(id uint32, idx, cnt uint8, name, text string) *Message {
+func chunkMsg(id uint64, idx, cnt uint8, name, text string) *Message {
 	return &Message{Name: name, Text: text, MsgID: id, ChunkIdx: idx, ChunkCnt: cnt}
 }
 
@@ -80,5 +80,31 @@ func TestReassemblerCompletesWithinTTL(t *testing.T) {
 	}
 	if len(rs.frags) != 0 {
 		t.Fatalf("a completed message should leave no pending fragments, got %d", len(rs.frags))
+	}
+}
+
+// TestReassemblerShowsMessageOnce checks that a repeated message is ignored for
+// as long as its sealed time could be accepted, and then forgotten.
+func TestReassemblerShowsMessageOnce(t *testing.T) {
+	rs := newReassembler()
+	base := time.Now()
+	cur := base
+	rs.now = func() time.Time { return cur }
+
+	for i, want := range []bool{false, true, false, false} {
+		if _, done := rs.Add(chunkMsg(1, uint8(i%2), 2, "a", "x")); done != want {
+			t.Fatalf("chunk %d: complete = %v, want %v", i, done, want)
+		}
+	}
+	rs.markSeen(2)
+	cur = base.Add(seenTTL)
+	if _, done := rs.Add(chunkMsg(2, 0, 1, "a", "own message replayed")); done {
+		t.Fatal("a message marked as seen was shown")
+	}
+
+	cur = base.Add(seenTTL + time.Second)
+	rs.Add(chunkMsg(3, 0, 1, "a", "later"))
+	if len(rs.seen) != 1 || len(rs.seenOrder) != 1 {
+		t.Fatalf("remembers %d messages, want only the last one", len(rs.seen))
 	}
 }
