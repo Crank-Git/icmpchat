@@ -282,3 +282,12 @@ func TestPrintable(t *testing.T) {
 		}
 	}
 }
+
+func TestIsLocalAddress(t *testing.T) {
+	if !isLocalAddress("127.0.0.1") {
+		t.Error("127.0.0.1 is not local")
+	}
+	if isLocalAddress("192.0.2.1") { // reserved for documentation
+		t.Error("192.0.2.1 is local")
+	}
+}

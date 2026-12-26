@@ -64,11 +64,33 @@ func (c *client) encode(name, text string) [][]byte {
 	return out
 }
 
+// join polls until the relay has said hello, and once more with the session from
+// it, which makes the client a member before anything sent after it.
+func (c *client) join() {
+	c.t.Helper()
+	for range 10 {
+		c.sender.SendPoll(c.member)
+		if _, _, _, err := c.listener.ReadNext(); err != nil {
+			c.t.Fatalf("ReadNext: %v", err)
+		}
+		for range 20 { // skip other traffic on loopback
+			select {
+			case <-c.member.PollNow():
+				c.sender.SendPoll(c.member)
+				return
+			default:
+				c.listener.ReadNext()
+			}
+		}
+	}
+	c.t.Fatal("the relay never said hello")
+}
+
 func (c *client) send(name, text string) {
 	c.t.Helper()
 	for _, payload := range c.encode(name, text) {
-		if !c.sender.SendRelay(c.member, payload) {
-			c.t.Fatal("the relay did not acknowledge the message")
+		if err := c.sender.SendRelay(c.member, payload); err != nil {
+			c.t.Fatalf("SendRelay: %v", err)
 		}
 	}
 }
@@ -156,8 +178,12 @@ func TestRelayDeliveryOverSockets(t *testing.T) {
 	defer relayL.Close()
 
 	r := newRooms(false)
+	// The listener follows the session of the hello, which this first poll gets.
 	poll := icmpchat.RelayHeader{Kind: icmpchat.RelayPoll, Client: c.member.ID, Room: "e2e"}
 	req := &icmpchat.EchoRequest{Src: net.ParseIP(ip), Dst: net.ParseIP(ip), ID: 0x4242, Seq: 7, Payload: poll.Wrap(nil)}
+	r.handle(relayL, req)
+	poll.Session = r.session(ip, "e2e", c.member.ID)
+	req.Payload = poll.Wrap(nil)
 	r.handle(relayL, req)
 	text := strings.Repeat("y", 900*icmpchat.RelayWindow)
 	payloads := c.encode("alice", text)
@@ -200,7 +226,11 @@ func TestRelayRoundTrip(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			startRelay(t, nil)
 			a, b := newClient(t, relayIP, "e2e", tc.key), newClient(t, relayIP, "e2e", tc.key)
-			b.receive(0, 0) // joins the room
+			if err := a.sender.SendRelay(a.member, a.encode("alice", "too early")[0]); err != icmpchat.ErrNobody {
+				t.Errorf("sending to an empty room = %v, want %v", err, icmpchat.ErrNobody)
+			}
+			a.join()
+			b.join()
 			a.send("alice", tc.text)
 			b.send("bob", "re: "+tc.text)
 			if got, want := b.receive(1, 5*time.Second), []string{"alice: " + tc.text}; !slices.Equal(got, want) {
@@ -221,7 +251,7 @@ func TestRelaySurvivesLoss(t *testing.T) {
 	replies := 0
 	startRelay(t, func([]byte) bool { replies++; return replies%7 == 0 })
 	a, b := newClient(t, relayIP, "e2e", nil), newClient(t, relayIP, "e2e", nil)
-	b.receive(0, 0) // joins the room
+	b.join()
 	var want []string
 	for i := range messages {
 		text := fmt.Sprintf("message %d", i)
@@ -247,7 +277,7 @@ func TestRelayLongestMessage(t *testing.T) {
 	const relayIP = "127.0.0.2"
 	startRelay(t, nil)
 	a, b := newClient(t, relayIP, "e2e", nil), newClient(t, relayIP, "e2e", nil)
-	b.receive(0, 0) // joins the room
+	b.join()
 	text := strings.Repeat("z", 255*900)
 	a.send("alice", text)
 	start := time.Now()

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -13,14 +14,6 @@ import (
 
 	"icmpchat/internal/icmpchat"
 )
-
-// incomingMsg is a fully reassembled chat message from the listener goroutine,
-// or a notice about dropped ones.
-type incomingMsg struct {
-	Name   string
-	Text   string
-	Notice string // set instead of Name and Text
-}
 
 func main() {
 	peer := flag.String("peer", "", "peer IP address (required for direct mode)")
@@ -82,12 +75,7 @@ func main() {
 		defer listener.Close()
 	}
 
-	incoming := make(chan incomingMsg)
 	lines := make(chan string)
-
-	if listener != nil {
-		go listenLoop(listener, incoming)
-	}
 	go inputLoop(lines)
 
 	// In relay mode, poll the relay every second. A poll is a keepalive that
@@ -110,25 +98,37 @@ func main() {
 	}
 
 	fmt.Print("> ")
-	for {
-		select {
-		case msg, ok := <-incoming:
-			if !ok {
-				continue
-			}
-			printIncoming(msg)
-		case line, ok := <-lines:
-			if !ok {
-				fmt.Println()
-				return
-			}
-			if line == "" {
-				fmt.Print("> ")
-				continue
-			}
-			sendLine(line, *name, key, sender, listener, client)
+	// The listener prints what it receives itself. Handing it to this goroutine
+	// would stop it from reading during a long send.
+	if listener != nil {
+		go listenLoop(listener)
+	}
+	// Our own messages only come back to us when someone replays them, unless we
+	// are chatting with this machine.
+	ignoreOwn := listener != nil && (client != nil || !isLocalAddress(*peer))
+	for line := range lines {
+		msgID := icmpchat.RandID()
+		if ignoreOwn {
+			listener.IgnoreMessage(msgID)
+		}
+		sendLine(line, *name, msgID, key, sender, client)
+	}
+	fmt.Println()
+}
+
+// isLocalAddress reports whether ip is an address of this machine.
+func isLocalAddress(ip string) bool {
+	parsed := net.ParseIP(ip)
+	if parsed.IsLoopback() {
+		return true
+	}
+	addrs, _ := net.InterfaceAddrs()
+	for _, a := range addrs {
+		if n, ok := a.(*net.IPNet); ok && n.IP.Equal(parsed) {
+			return true
 		}
 	}
+	return false
 }
 
 // pollInterval is how often a relay client polls the relay. Each poll is a
@@ -183,7 +183,8 @@ func inputLoop(lines chan<- string) {
 	}
 }
 
-func listenLoop(l *icmpchat.Listener, incoming chan<- incomingMsg) {
+// listenLoop prints every message that arrives.
+func listenLoop(l *icmpchat.Listener) {
 	var lastNotice time.Time
 	for {
 		msgName, text, ok, err := l.ReadNext()
@@ -191,12 +192,12 @@ func listenLoop(l *icmpchat.Listener, incoming chan<- incomingMsg) {
 			var dropped icmpchat.DroppedError
 			if errors.As(err, &dropped) && time.Since(lastNotice) > noticeInterval {
 				lastNotice = time.Now()
-				incoming <- incomingMsg{Notice: dropped.Error()}
+				fmt.Printf("\n! %s\n> ", printable(dropped.Error()))
 			}
 			continue
 		}
 		if ok {
-			incoming <- incomingMsg{Name: msgName, Text: text}
+			printIncoming(msgName, text)
 		}
 	}
 }
@@ -206,14 +207,9 @@ func listenLoop(l *icmpchat.Listener, incoming chan<- incomingMsg) {
 const noticeInterval = time.Minute
 
 // printIncoming renders a received message on its own line above the prompt.
-func printIncoming(msg incomingMsg) {
-	if msg.Notice != "" {
-		fmt.Printf("\n! %s\n> ", printable(msg.Notice))
-		return
-	}
+func printIncoming(name, text string) {
 	ts := time.Now().Format("15:04:05")
-	fmt.Printf("\n%s %s: %s\n", ts, printable(msg.Name), printable(msg.Text))
-	fmt.Print("> ")
+	fmt.Printf("\n%s %s: %s\n> ", ts, printable(name), printable(text))
 }
 
 // printable escapes the characters in received text that could control the
@@ -262,23 +258,25 @@ func loadPassphrase(keyGiven, fileGiven bool, key, keyFile string) (string, erro
 // sendLine encodes and transmits one chat message, chunking long text, and
 // reports for each chunk whether it was acknowledged: by the peer's kernel in
 // direct mode, or by the relay when client is set.
-func sendLine(line, name string, key []byte, sender *icmpchat.Sender, listener *icmpchat.Listener, client *icmpchat.RelayClient) {
-	send, room, overhead, noAck := sender.Send, "", 0, "✗ (no reply)"
+func sendLine(line, name string, msgID uint64, key []byte, sender *icmpchat.Sender, client *icmpchat.RelayClient) {
+	room, overhead := "", 0
+	send := func(payload []byte) error {
+		if !sender.Send(payload) {
+			return errors.New("no reply")
+		}
+		return nil
+	}
 	if client != nil {
-		send = func(chatPayload []byte) bool { return sender.SendRelay(client, chatPayload) }
+		send = func(payload []byte) error { return sender.SendRelay(client, payload) }
 		room = client.Room
 		overhead = icmpchat.RelayHeaderLen(room) // keeps each packet within the size limit
-		noAck = "✗ (no answer from the relay)"
 	}
 	chunks, cnt, err := icmpchat.ChunkText(name, line, key, overhead)
 	if err != nil {
 		fmt.Println("✗ (message too long)")
 		return
 	}
-	msgID, now := icmpchat.RandID(), time.Now()
-	if client != nil && listener != nil {
-		listener.IgnoreMessage(msgID)
-	}
+	now := time.Now()
 	for i, c := range chunks {
 		m := &icmpchat.Message{
 			Name:     name,
@@ -293,7 +291,7 @@ func sendLine(line, name string, key []byte, sender *icmpchat.Sender, listener *
 			fmt.Println("✗ (encode error)")
 			return
 		}
-		if send(payload) {
+		if err := send(payload); err == nil {
 			fmt.Println("✓")
 		} else {
 			// i chunks (0..i-1) were acknowledged before this one failed. For a
@@ -302,7 +300,7 @@ func sendLine(line, name string, key []byte, sender *icmpchat.Sender, listener *
 			if notice := partialSendNotice(i, int(cnt)); notice != "" {
 				fmt.Println(notice)
 			} else {
-				fmt.Println(noAck)
+				fmt.Printf("✗ (%v)\n", err)
 			}
 			return
 		}

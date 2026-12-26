@@ -229,6 +229,7 @@ func TestHandleRelayDelivery(t *testing.T) {
 		{"not from the relay", "10.0.0.9", func(h *RelayHeader) {}, chat, false},
 		{"for another client on this address", testRelayIP, func(h *RelayHeader) { h.Client++ }, chat, false},
 		{"for another room", testRelayIP, func(h *RelayHeader) { h.Room = "other" }, chat, false},
+		{"from another session", testRelayIP, func(h *RelayHeader) { h.Session++ }, chat, false},
 		{"after a gap", testRelayIP, func(h *RelayHeader) { h.Seq = 2 }, chat, false},
 		{"echo of our own message", testRelayIP, func(h *RelayHeader) { h.Kind = RelayMessage }, chat, false},
 		{"ack", testRelayIP, func(h *RelayHeader) { h.Kind = RelayAck }, nil, false},
@@ -279,6 +280,30 @@ func TestRelayDeliveryOrder(t *testing.T) {
 	case <-l.room.PollNow():
 	default:
 		t.Fatal("a full window did not ask for a poll")
+	}
+}
+
+// TestRelayHello checks that a hello sets what the next poll says and asks for it
+// at once, and that deliveries continue from there.
+func TestRelayHello(t *testing.T) {
+	l := newRelayListener(t, nil)
+	c := l.room
+	if c.accept(RelayHeader{Kind: RelayHello, Client: c.ID, Session: 99, Seq: 7, Room: c.Room}) {
+		t.Fatal("a hello was taken for a delivery")
+	}
+	select {
+	case <-c.PollNow():
+	default:
+		t.Fatal("a hello did not ask for a poll")
+	}
+	if h := c.poll(); h.Kind != RelayPoll || h.Session != 99 || h.Seq != 7 {
+		t.Fatalf("next poll = %+v, want session 99 from 7", h)
+	}
+	if !c.accept(RelayHeader{Kind: RelayDeliver, Client: c.ID, Session: 99, Seq: 8, Room: c.Room}) {
+		t.Fatal("the delivery after the hello was dropped")
+	}
+	if c.accept(RelayHeader{Kind: RelayHello, Client: c.ID + 1, Session: 5, Room: c.Room}); c.poll().Session != 99 {
+		t.Fatal("a hello for another client was accepted")
 	}
 }
 

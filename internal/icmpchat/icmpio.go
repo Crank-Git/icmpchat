@@ -89,17 +89,32 @@ func (s *Sender) Send(payload []byte) bool {
 	return s.sendAndWait(payload, func(reply []byte) bool { return bytes.Equal(reply, payload) })
 }
 
-// SendRelay posts one chat payload to the client's room and returns true when
-// the relay confirms it queued the message. The kernel of the relay's host also
+// Reasons for SendRelay to fail.
+var (
+	ErrNoAnswer = errors.New("no answer from the relay")
+	ErrNobody   = errors.New("nobody else is in the room")
+)
+
+// SendRelay posts one chat payload to the client's room and returns nil when the
+// relay confirms it queued the message. The kernel of the relay's host also
 // answers, but that says nothing about the relay, so it does not count.
-func (s *Sender) SendRelay(c *RelayClient, chatPayload []byte) bool {
-	h := RelayHeader{Kind: RelayMessage, Client: c.ID, Seq: c.sent.Add(1), Room: c.Room}
-	ack := h
-	ack.Kind = RelayAck
-	return s.sendAndWait(h.Wrap(chatPayload), func(reply []byte) bool {
-		got, _, ok := ParseRelay(reply)
-		return ok && got == ack
+func (s *Sender) SendRelay(c *RelayClient, chatPayload []byte) error {
+	h := c.message()
+	queued, nobody := h, h
+	queued.Kind, nobody.Kind = RelayAck, RelayNobody
+	result := ErrNoAnswer
+	s.sendAndWait(h.Wrap(chatPayload), func(reply []byte) bool {
+		switch got, _, _ := ParseRelay(reply); got {
+		case queued:
+			result = nil
+		case nobody:
+			result = ErrNobody
+		default:
+			return false
+		}
+		return true
 	})
+	return result
 }
 
 // sendAndWait writes one echo request carrying payload and returns true when an
@@ -153,9 +168,7 @@ func (s *Sender) drain() {
 // not swallow a delivery. The kernel's auto-ack of the poll is harmless because
 // the listener only accepts deliveries.
 func (s *Sender) SendPoll(c *RelayClient) bool {
-	received := c.received.Load()
-	c.polled.Store(received)
-	payload := RelayHeader{Kind: RelayPoll, Client: c.ID, Seq: received, Room: c.Room}.Wrap(nil)
+	payload := c.poll().Wrap(nil)
 	msg := icmp.Message{
 		Type: ipv4.ICMPTypeEcho,
 		Code: 0,

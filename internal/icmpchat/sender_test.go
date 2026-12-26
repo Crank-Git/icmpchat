@@ -176,7 +176,7 @@ func TestSendRelayNeedsRelay(t *testing.T) {
 		t.Fatal(err)
 	}
 	chat, _ := Encode(&Message{Name: "a", Text: "b", ChunkCnt: 1}, "demo", nil)
-	if s.SendRelay(c, chat) {
-		t.Fatal("message reported as accepted without a relay")
+	if err := s.SendRelay(c, chat); err != ErrNoAnswer {
+		t.Fatalf("SendRelay without a relay = %v, want %v", err, ErrNoAnswer)
 	}
 }

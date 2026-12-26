@@ -15,6 +15,10 @@
 package main
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
 	"flag"
 	"fmt"
 	"net"
@@ -69,18 +73,24 @@ func main() {
 	}
 }
 
-// maxQueue caps how many chat payloads are held for a member. It fits the
-// longest possible message, which is 255 chunks.
-const maxQueue = 256
+const (
+	// maxQueue caps how many chat payloads are held for a member. It fits the
+	// longest possible message, which is 255 chunks.
+	maxQueue = 256
+
+	// maxPerAddr caps how many members one IP address can have, so that a single
+	// host cannot use up the relay's memory.
+	maxPerAddr = 64
+)
 
 // member is one client in a room. Its queue holds the payloads it has not
 // confirmed yet, oldest first. The first sent of them have been sent before.
 type member struct {
+	addr     string
 	lastSeen time.Time
 	queue    [][]byte
 	sent     int
 	next     uint32 // delivery number of queue[0]
-	polled   bool   // next is known, which takes a first poll
 	dropped  int    // payloads dropped since the last poll because the queue was full
 }
 
@@ -89,15 +99,18 @@ type member struct {
 // IP address.
 type rooms struct {
 	verbose bool
+	secret  []byte // for session
 
 	mu      sync.Mutex
 	members map[string]map[uint64]*member // room -> client ID
 
-	lastOldClient time.Time // when a version 1 client was last logged
+	lastWarning time.Time // see warnf
 }
 
 func newRooms(verbose bool) *rooms {
-	return &rooms{verbose: verbose, members: map[string]map[uint64]*member{}}
+	secret := make([]byte, 32)
+	rand.Read(secret) // never fails
+	return &rooms{verbose: verbose, secret: secret, members: map[string]map[uint64]*member{}}
 }
 
 // replier answers an echo request; it is an *icmpchat.Listener outside tests.
@@ -111,35 +124,37 @@ type replier interface {
 func (r *rooms) handle(l replier, req *icmpchat.EchoRequest) {
 	h, chatPayload, ok := icmpchat.ParseRelay(req.Payload)
 	if !ok {
-		if icmpchat.IsOldVersion(req.Payload) && time.Since(r.lastOldClient) > time.Minute {
-			r.lastOldClient = time.Now()
-			fmt.Fprintf(os.Stderr, "relay: ignoring %s, which runs an older icmpchat and needs to upgrade\n", req.Src)
+		if icmpchat.IsOldVersion(req.Payload) {
+			r.warnf("ignoring %s, which runs an older icmpchat and needs to upgrade", req.Src)
 		}
 		return
 	}
-	reply := icmpchat.RelayHeader{Client: h.Client, Seq: h.Seq, Room: h.Room}
 	switch h.Kind {
 	case icmpchat.RelayMessage:
 		n := r.post(h.Room, h.Client, chatPayload)
 		r.logf("room %q: message from %s queued for %d member(s)", h.Room, req.Src, n)
-		reply.Kind = icmpchat.RelayAck
-		if !l.SendReply(req, reply.Wrap(nil)) {
-			r.logf("room %q: ack to %s failed", h.Room, req.Src)
+		h.Kind = icmpchat.RelayAck
+		if n == 0 {
+			h.Kind = icmpchat.RelayNobody
+		}
+		if !l.SendReply(req, h.Wrap(nil)) {
+			r.logf("room %q: answer to %s failed", h.Room, req.Src)
 		}
 	case icmpchat.RelayPoll:
-		first, payloads, dropped := r.poll(h.Room, h.Client, h.Seq)
-		if dropped > 0 {
-			fmt.Fprintf(os.Stderr, "relay: room %q: dropped %d packet(s) for %s, whose queue was full\n", h.Room, dropped, req.Src)
+		reply, payloads := r.poll(req.Src.String(), h)
+		if reply.Kind == icmpchat.RelayHello {
+			r.logf("room %q: hello to %s", h.Room, req.Src)
+			l.SendReply(req, reply.Wrap(nil))
+			return
 		}
 		if len(payloads) > 0 {
 			r.logf("room %q: sending %d packet(s) to %s", h.Room, len(payloads), req.Src)
 		}
-		reply.Kind = icmpchat.RelayDeliver
-		for i, p := range payloads {
-			reply.Seq = first + uint32(i)
+		for _, p := range payloads {
 			if !l.SendReply(req, reply.Wrap(p)) {
 				r.logf("room %q: delivery to %s failed", h.Room, req.Src)
 			}
+			reply.Seq++
 		}
 	}
 }
@@ -150,28 +165,30 @@ func (r *rooms) logf(format string, args ...any) {
 	}
 }
 
-// touch returns the member, adding it to the room if needed, and marks it as
-// active. The caller holds r.mu.
-func (r *rooms) touch(room string, client uint64) *member {
-	if r.members[room] == nil {
-		r.members[room] = map[uint64]*member{}
+// warnf logs a problem that any packet can cause, at most once a minute. Only
+// the receive loop calls it.
+func (r *rooms) warnf(format string, args ...any) {
+	if time.Since(r.lastWarning) > time.Minute {
+		r.lastWarning = time.Now()
+		fmt.Fprintf(os.Stderr, "relay: "+format+"\n", args...)
 	}
-	m := r.members[room][client]
-	if m == nil {
-		m = &member{}
-		r.members[room][client] = m
-	}
-	m.lastSeen = time.Now()
-	return m
+}
+
+// session returns the value a client at addr must send in its polls. The relay
+// sends it to addr in a hello, so a client that knows it receives what is sent
+// there. Nothing needs to be stored for clients that have not shown that.
+func (r *rooms) session(addr, room string, client uint64) uint64 {
+	mac := hmac.New(sha256.New, r.secret)
+	fmt.Fprintf(mac, "%s %d %s", addr, client, room)
+	return binary.BigEndian.Uint64(mac.Sum(nil))
 }
 
 // post queues a chat payload for every member of the room except the client that
 // sent it, and returns how many there are. A full queue drops its oldest payload
 // that was not sent yet; one that was sent has a number the client waits for.
-func (r *rooms) post(room string, from uint64, chatPayload []byte) int {
+func (r *rooms) post(room string, from uint64, chatPayload []byte) (queued int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.touch(room, from)
 	for id, m := range r.members[room] {
 		if id == from {
 			continue
@@ -181,37 +198,81 @@ func (r *rooms) post(room string, from uint64, chatPayload []byte) int {
 			m.dropped++
 		}
 		m.queue = append(m.queue, chatPayload)
+		queued++
 	}
-	return len(r.members[room]) - 1
+	return queued
 }
 
-// poll forgets the payloads the client has confirmed, up to number received, and
-// returns the next ones to send with the number of the first. It also returns
-// how many were dropped since the last poll.
+// poll handles a poll from a client at addr. It returns either a hello, or the
+// next payloads to deliver with the header for the first of them.
 //
-// Unconfirmed payloads are sent again. A poll that confirms nothing new gets
-// only one, so that forged polls cannot make the relay flood someone else.
-func (r *rooms) poll(room string, client uint64, received uint32) (first uint32, payloads [][]byte, dropped int) {
+// A poll confirms the payloads up to h.Seq, which are forgotten. Unconfirmed ones
+// are sent again. If it confirms nothing new, only one is, since the others may
+// still be on their way.
+func (r *rooms) poll(addr string, h icmpchat.RelayHeader) (reply icmpchat.RelayHeader, payloads [][]byte) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	m := r.touch(room, client)
-	if !m.polled {
-		// Continue the client's numbering, in case the relay restarted.
-		m.polled = true
-		m.next = received + 1
+	reply = h
+	reply.Kind = icmpchat.RelayHello
+	reply.Session = r.session(addr, h.Room, h.Client)
+	m := r.members[h.Room][h.Client]
+	if h.Session != reply.Session {
+		// A new client, one whose address changed, a restarted relay, or a poll
+		// with a forged source. The hello is no larger than the poll, so forged
+		// polls cannot be used to flood someone.
+		if m != nil {
+			reply.Seq = m.next - 1
+		}
+		return reply, nil
+	}
+	if m == nil {
+		if r.countAt(addr) >= maxPerAddr {
+			r.warnf("refusing a client at %s, which already has %d", addr, maxPerAddr)
+			reply.Kind = icmpchat.RelayDeliver
+			return reply, nil
+		}
+		// Continue the client's numbering, in case it was here before.
+		m = &member{next: h.Seq + 1}
+		if r.members[h.Room] == nil {
+			r.members[h.Room] = map[uint64]*member{}
+		}
+		r.members[h.Room][h.Client] = m
+	}
+	m.addr, m.lastSeen = addr, time.Now()
+
+	confirmed := h.Seq + 1 - m.next
+	if confirmed > uint32(m.sent) {
+		// Out of step: an old poll that arrived late, or a forged one before it.
+		reply.Seq = m.next - 1
+		return reply, nil
 	}
 	window := icmpchat.RelayWindow
-	if confirmed := received + 1 - m.next; confirmed > 0 && confirmed <= uint32(m.sent) {
-		m.queue = slices.Delete(m.queue, 0, int(confirmed))
-		m.sent -= int(confirmed)
-		m.next = received + 1
-	} else if m.sent > 0 {
+	if confirmed == 0 && m.sent > 0 {
 		window = 1
+	}
+	m.queue = slices.Delete(m.queue, 0, int(confirmed))
+	m.sent -= int(confirmed)
+	m.next += confirmed
+	if m.dropped > 0 {
+		fmt.Fprintf(os.Stderr, "relay: room %q: dropped %d packet(s) for %s, whose queue was full\n", h.Room, m.dropped, addr)
+		m.dropped = 0
 	}
 	n := min(window, len(m.queue))
 	m.sent = max(m.sent, n)
-	dropped, m.dropped = m.dropped, 0
-	return m.next, slices.Clone(m.queue[:n]), dropped
+	reply.Kind, reply.Seq = icmpchat.RelayDeliver, m.next
+	return reply, slices.Clone(m.queue[:n])
+}
+
+// countAt returns how many members addr has. The caller holds r.mu.
+func (r *rooms) countAt(addr string) (n int) {
+	for _, members := range r.members {
+		for _, m := range members {
+			if m.addr == addr {
+				n++
+			}
+		}
+	}
+	return n
 }
 
 // prune drops members that were last active before the deadline, with their

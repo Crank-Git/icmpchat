@@ -52,6 +52,9 @@ The seal also covers the header and the room name, so a recorded message cannot 
 moved to another room. Ciphertext that fails authentication (wrong key, wrong room
 or tampering) is dropped silently.
 
+A client ignores its own messages when they come back to it, except in direct mode
+with an address of the same machine.
+
 To stop replays, a receiver with a key drops messages whose sealed `time` is more
 than 5 minutes from its own clock, and prints a notice at most once a minute.
 Repeats within those 5 minutes are caught by their `msgid`. That memory is lost on
@@ -64,7 +67,7 @@ Every packet between a client and the relay starts with a **visible relay header
 It stays unencrypted so the relay can route without the key:
 
 ```
-magic[4]="ICHR" ver[1]=2 kind[1] client[8] seq[4] roomLen[1] room
+magic[4]="ICHR" ver[1]=2 kind[1] client[8] session[8] seq[4] roomLen[1] room
 ```
 
 | `kind`      | Direction      | ICMP         | `seq`                           | Followed by  |
@@ -73,26 +76,38 @@ magic[4]="ICHR" ver[1]=2 kind[1] client[8] seq[4] roomLen[1] room
 | 2 poll      | client → relay | echo request | last delivery received in order | nothing      |
 | 3 delivery  | relay → client | echo reply   | delivery number                 | chat payload |
 | 4 ack       | relay → client | echo reply   | copied from the message         | nothing      |
+| 5 nobody    | relay → client | echo reply   | copied from the message         | nothing      |
+| 6 hello     | relay → client | echo reply   | where to continue from          | nothing      |
 
 `client` is a random ID that each client picks at startup. The relay knows members
 by it rather than by IP address, so several clients behind one router, or on one
-machine, can share a room.
+machine, can share a room. One address can have up to 64 members.
+
+`session` shows that a client receives what is sent to its address. It is a keyed
+hash of the address, room and client ID, with a secret the relay picks at startup.
+Messages and their answers leave it 0.
 
 How it works:
 
 - The relay queues each message for every *other* member of the room and answers
   with an ack. `✓` therefore means the relay has the message, not that anyone has
-  read it.
-- Members **pull** their messages by polling about once a second. A poll joins the
-  room or keeps the member in it, confirms the deliveries received so far, and asks
-  for the next ones. Members that go quiet are pruned after a configurable TTL.
+  read it. If there is no other member, it answers "nobody" and keeps nothing.
+- Members **pull** their messages by polling about once a second. A poll confirms
+  the deliveries received so far and asks for the next ones. Members that go quiet
+  are pruned after a configurable TTL.
+- A poll with the wrong `session` gets a hello with the right one, and the client
+  polls again at once. Only then does it join the room. This happens on the first
+  poll, when a client's address changes, and after the relay restarts. The hello is
+  no larger than the poll, so polls with a forged source address cannot be used to
+  flood someone else, and they take up no memory.
 - The relay answers a poll with up to 32 deliveries, oldest first. They stay queued
   until a later poll confirms them, so lost ones are sent again. A client that
   received all 32 polls again at once.
 - A client only accepts the next delivery in order. After a gap it drops the rest
-  and the relay resends from the first missing one.
-- If a poll confirms nothing new, the relay resends a single packet. Otherwise
-  polls with a forged source address could make it flood someone else.
+  and the relay resends from the first missing one. If a poll confirms nothing new,
+  the relay resends only one, since the others may still be on their way.
+- If a poll confirms something the relay did not expect, the relay sends a hello
+  with the `seq` to continue from.
 - Replies use the ICMP id and seq of the request, and come from the address it was
   sent to, so a relay host may have several addresses.
 

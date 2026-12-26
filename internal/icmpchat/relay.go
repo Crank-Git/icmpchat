@@ -4,16 +4,15 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
-	"sync/atomic"
+	"sync"
 )
 
 // Relay header (big-endian). It fronts every packet between a client and a
 // relay and is never sealed, so the relay can route without the key:
 //
-//	magic[4]="ICHR" ver[1] kind[1] client[8] seq[4] roomLen[1] room
+//	magic[4]="ICHR" ver[1] kind[1] client[8] session[8] seq[4] roomLen[1] room
 //
-// Messages and deliveries carry a chat payload after it; polls and acks end
-// there.
+// Messages and deliveries carry a chat payload after it; the others end there.
 
 // RelayKind says what a relay packet is for.
 type RelayKind uint8
@@ -23,10 +22,12 @@ const (
 	RelayPoll    RelayKind = 2 // client -> relay: Seq is the last delivery received
 	RelayDeliver RelayKind = 3 // relay -> client: a queued chat payload; Seq is its number
 	RelayAck     RelayKind = 4 // relay -> client: the message with this Seq was queued
+	RelayNobody  RelayKind = 5 // relay -> client: it was not, as nobody else is in the room
+	RelayHello   RelayKind = 6 // relay -> client: poll again with this Session, from this Seq
 )
 
 // relayHeaderBase is the length of a relay header without the room name.
-const relayHeaderBase = 19
+const relayHeaderBase = 27
 
 // RelayWindow is how many deliveries a relay sends before the client confirms
 // them with a poll.
@@ -36,8 +37,11 @@ const RelayWindow = 32
 type RelayHeader struct {
 	Kind   RelayKind
 	Client uint64 // the client this packet comes from or goes to
-	Seq    uint32
-	Room   string // 1 to 255 bytes
+	// Session proves that a client receives what is sent to its address. The
+	// relay picks it. It is 0 in messages and their answers.
+	Session uint64
+	Seq     uint32
+	Room    string // 1 to 255 bytes
 }
 
 // RelayHeaderLen returns the on-wire length of a relay header for the room.
@@ -46,12 +50,13 @@ func RelayHeaderLen(room string) int {
 }
 
 // Wrap returns the packet made of the header and the chat payload, which is nil
-// for polls and acks.
+// except for messages and deliveries.
 func (h RelayHeader) Wrap(chatPayload []byte) []byte {
 	b := make([]byte, 0, RelayHeaderLen(h.Room)+len(chatPayload))
 	b = append(b, relayMagicStr...)
 	b = append(b, protoVer, byte(h.Kind))
 	b = binary.BigEndian.AppendUint64(b, h.Client)
+	b = binary.BigEndian.AppendUint64(b, h.Session)
 	b = binary.BigEndian.AppendUint32(b, h.Seq)
 	b = append(b, uint8(len(h.Room)))
 	b = append(b, h.Room...)
@@ -64,21 +69,22 @@ func ParseRelay(payload []byte) (h RelayHeader, chatPayload []byte, ok bool) {
 	if len(payload) < relayHeaderBase || string(payload[0:4]) != relayMagicStr || payload[4] != protoVer {
 		return RelayHeader{}, nil, false
 	}
-	roomLen := int(payload[18])
+	roomLen := int(payload[relayHeaderBase-1])
 	if roomLen == 0 || len(payload) < relayHeaderBase+roomLen {
 		return RelayHeader{}, nil, false
 	}
 	h = RelayHeader{
-		Kind:   RelayKind(payload[5]),
-		Client: binary.BigEndian.Uint64(payload[6:14]),
-		Seq:    binary.BigEndian.Uint32(payload[14:18]),
-		Room:   string(payload[relayHeaderBase : relayHeaderBase+roomLen]),
+		Kind:    RelayKind(payload[5]),
+		Client:  binary.BigEndian.Uint64(payload[6:14]),
+		Session: binary.BigEndian.Uint64(payload[14:22]),
+		Seq:     binary.BigEndian.Uint32(payload[22:26]),
+		Room:    string(payload[relayHeaderBase : relayHeaderBase+roomLen]),
 	}
 	chatPayload = payload[relayHeaderBase+roomLen:]
 	switch h.Kind {
 	case RelayMessage, RelayDeliver:
 		ok = bytes.HasPrefix(chatPayload, magic)
-	case RelayPoll, RelayAck:
+	case RelayPoll, RelayAck, RelayNobody, RelayHello:
 		ok = len(chatPayload) == 0
 	}
 	if !ok {
@@ -94,10 +100,13 @@ type RelayClient struct {
 	ID   uint64
 	Room string
 
-	sent     atomic.Uint32 // Seq of the last message sent
-	received atomic.Uint32 // Seq of the last delivery received in order
-	polled   atomic.Uint32 // received, as of the last poll
-	pollNow  chan struct{}
+	mu       sync.Mutex
+	sent     uint32 // Seq of the last message sent
+	session  uint64 // from the relay's last hello
+	received uint32 // Seq of the last delivery received in order
+	polled   uint32 // received, as of the last poll
+
+	pollNow chan struct{}
 }
 
 // NewRelayClient returns a member of room with a new random ID, which lets a
@@ -109,25 +118,53 @@ func NewRelayClient(room string) (*RelayClient, error) {
 	return &RelayClient{ID: RandID(), Room: room, pollNow: make(chan struct{}, 1)}, nil
 }
 
-// PollNow receives a value when a full window has arrived, so more may be queued
-// and the next poll should not wait.
+// PollNow receives a value when the next poll should not wait: the relay said
+// hello, or a full window arrived and more may be queued.
 func (c *RelayClient) PollNow() <-chan struct{} {
 	return c.pollNow
 }
 
-// accept reports whether h is the next delivery for this client. Anything else
-// is dropped: a repeat was already handled, and after a gap the relay resends
-// from the first delivery that is missing.
+// message returns the header for the next message.
+func (c *RelayClient) message() RelayHeader {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sent++
+	return RelayHeader{Kind: RelayMessage, Client: c.ID, Seq: c.sent, Room: c.Room}
+}
+
+// poll returns the header for the next poll.
+func (c *RelayClient) poll() RelayHeader {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.polled = c.received
+	return RelayHeader{Kind: RelayPoll, Client: c.ID, Session: c.session, Seq: c.received, Room: c.Room}
+}
+
+// accept processes a packet from the relay and reports whether it is the next
+// delivery. Other deliveries are dropped: a repeat was already handled, and
+// after a gap the relay resends from the first one that is missing.
 func (c *RelayClient) accept(h RelayHeader) bool {
-	if h.Kind != RelayDeliver || h.Client != c.ID || h.Room != c.Room || h.Seq != c.received.Load()+1 {
+	if h.Client != c.ID || h.Room != c.Room {
 		return false
 	}
-	c.received.Store(h.Seq)
-	if h.Seq-c.polled.Load() == RelayWindow {
-		select {
-		case c.pollNow <- struct{}{}:
-		default:
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	switch {
+	case h.Kind == RelayHello:
+		// The relay does not know this client yet, or they disagree on what was
+		// delivered. Going back is harmless, since repeated messages are ignored.
+		c.session, c.received = h.Session, h.Seq
+	case h.Kind == RelayDeliver && h.Session == c.session && h.Seq == c.received+1:
+		c.received = h.Seq
+		if c.received-c.polled != RelayWindow {
+			return true
 		}
+	default:
+		return false
 	}
-	return true
+	select {
+	case c.pollNow <- struct{}{}:
+	default:
+	}
+	return h.Kind == RelayDeliver
 }
