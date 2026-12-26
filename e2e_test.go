@@ -193,8 +193,8 @@ func runRelayClientFor(t *testing.T, bin string, dur time.Duration, args ...stri
 // logging is silent by default and only appears under --verbose. The default
 // run must not scroll the chat with a line every second.
 func TestE2EPollLoggingGatedByVerbose(t *testing.T) {
-	if runtime.GOOS == "linux" && os.Getuid() != 0 {
-		t.Skip("relay sender socket needs root on Linux; run with sudo for a full e2e")
+	if os.Getuid() != 0 {
+		t.Skip("a client only polls when it can receive, which needs root")
 	}
 	bin := buildBinary(t)
 
@@ -230,7 +230,7 @@ func TestE2ERejectsBadArguments(t *testing.T) {
 	}{
 		{"not an IPv4 address", []string{"--relay", "192.168.1.300"}},
 		{"not an IPv4 address", []string{"--peer", "host.example.com"}},
-		{"--room must not be empty", []string{"--relay", "127.0.0.1", "--room", ""}},
+		{"--room: room must be 1 to 255 bytes", []string{"--relay", "127.0.0.1", "--room", ""}},
 		{"--key must not be empty", []string{"--peer", "127.0.0.1", "--key", ""}},
 		{"is empty", []string{"--peer", "127.0.0.1", "--key-file", empty}},
 		{"cannot read --key-file", []string{"--peer", "127.0.0.1", "--key-file", ""}},

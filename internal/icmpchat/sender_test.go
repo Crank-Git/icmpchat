@@ -52,13 +52,13 @@ func TestSenderLoopback(t *testing.T) {
 		t.Skip("raw sender fallback; covered by the e2e binary test")
 	}
 
-	payload := []byte("ICHT\x01\x00\x00\x00\x00\x00\x00\x00hello")
+	payload := []byte("ICHT\x02\x00\x00\x00\x00\x00\x00\x00hello")
 	if !s.Send(payload) {
 		t.Fatalf("Send did not receive echo reply within timeout")
 	}
 	// Send() consumed the matching reply. Verify the reply carried our payload
 	// by sending a second request and inspecting its reply directly.
-	second := []byte("ICHT\x01\x00\x00\x00\x00\x00\x00\x00second")
+	second := []byte("ICHT\x02\x00\x00\x00\x00\x00\x00\x00second")
 	msg := icmp.Message{
 		Type: ipv4.ICMPTypeEcho,
 		Code: 0,
@@ -94,8 +94,7 @@ func TestSenderLoopback(t *testing.T) {
 
 // TestSendPollLoopback verifies SendPoll writes a poll to loopback without
 // root and without consuming a reply (it is write-only, so a poll never
-// swallows a delivery). The poll carries exactly the poll header the relay
-// expects to recognize.
+// swallows a delivery).
 func TestSendPollLoopback(t *testing.T) {
 	s, err := NewSender("127.0.0.1")
 	if err != nil {
@@ -110,16 +109,11 @@ func TestSendPollLoopback(t *testing.T) {
 		t.Skip("raw sender fallback; covered by the e2e binary test")
 	}
 
-	pollPayload, err := BuildPollHeader("demo")
+	c, err := NewRelayClient("demo")
 	if err != nil {
-		t.Fatalf("BuildPollHeader: %v", err)
+		t.Fatalf("NewRelayClient: %v", err)
 	}
-	// A poll must be exactly the relay header: magic, ver, relay|poll flags,
-	// room length, and room bytes -- nothing trailing.
-	if got, want := len(pollPayload), RelayHeaderLen("demo"); got != want {
-		t.Fatalf("poll length = %d, want %d", got, want)
-	}
-	if !s.SendPoll(pollPayload) {
+	if !s.SendPoll(c) {
 		t.Fatalf("SendPoll failed to write poll to loopback")
 	}
 }
@@ -150,12 +144,12 @@ func TestSendAfterManyPolls(t *testing.T) {
 	}
 	defer s.Close()
 
-	poll, err := BuildPollHeader("demo")
+	c, err := NewRelayClient("demo")
 	if err != nil {
-		t.Fatalf("BuildPollHeader: %v", err)
+		t.Fatalf("NewRelayClient: %v", err)
 	}
 	for range 1000 {
-		s.SendPoll(poll)
+		s.SendPoll(c)
 	}
 	start := time.Now()
 	if !s.Send([]byte("ICHT after polls")) {
@@ -163,5 +157,26 @@ func TestSendAfterManyPolls(t *testing.T) {
 	}
 	if took := time.Since(start); took >= replyTimeout {
 		t.Fatalf("Send took %v, so the first ack was lost", took)
+	}
+}
+
+// TestSendRelayNeedsRelay checks that the kernel's echo reply does not count as
+// the relay's ack: nothing on loopback runs a relay here.
+func TestSendRelayNeedsRelay(t *testing.T) {
+	s, err := NewSender("127.0.0.1")
+	if err != nil {
+		if isICMPPermissionErr(err) {
+			t.Skipf("ICMP sender socket unavailable: %v", err)
+		}
+		t.Fatalf("NewSender: %v", err)
+	}
+	defer s.Close()
+	c, err := NewRelayClient("demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	chat, _ := Encode(&Message{Name: "a", Text: "b", ChunkCnt: 1}, "demo", nil)
+	if s.SendRelay(c, chat) {
+		t.Fatal("message reported as accepted without a relay")
 	}
 }

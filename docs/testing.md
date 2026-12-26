@@ -8,11 +8,11 @@ Tests come in seven levels:
 
 | Level             | File(s)                                         | What it covers                                              | Needs root? |
 | ----------------- | ----------------------------------------------- | ----------------------------------------------------------- | ----------- |
-| Unit              | `proto_test.go`                                 | encode/decode, 5000-byte chunking, bad magic, truncation, wrong key | no |
+| Unit              | `proto_test.go`                                 | encode/decode, 5000-byte chunking, bad magic, truncation, wrong key or room | no |
 | Integration       | `integration_test.go`                           | full wire pipeline: encode → chunk → reassemble → decode, multi-message | no |
-| Socket pipeline   | `icmpio_test.go`, `listener_test.go`            | IP-header stripping, source filtering, echo-reply ignoring  | no (synthetic packets) |
-| Relay routing     | `cmd/relay/relay_test.go`                       | room membership, target selection, stale-member pruning      | no |
-| Relay end-to-end  | `cmd/relay/relay_e2e_test.go`                   | relay delivery and a full round trip over real ICMP sockets | **yes** (the round trip is Linux only) |
+| Socket pipeline   | `icmpio_test.go`, `listener_test.go`            | IP-header stripping, source filtering, delivery order, replays | no (synthetic packets) |
+| Relay routing     | `cmd/relay/relay_test.go`, `relay_proto_test.go` | relay header, membership, queueing, resending, pruning      | no |
+| Relay end-to-end  | `cmd/relay/relay_e2e_test.go`                   | delivery, round trips, packet loss and the longest message over real ICMP sockets | **yes** (all but delivery are Linux only) |
 | End-to-end        | `e2e_test.go`                                   | builds the real binary and runs it against 127.0.0.1        | sender only (unprivileged on macOS) |
 | Remote two-host   | `scripts/e2e_remote.sh`                         | real chat between two machines over the LAN                 | **yes** (Linux only) |
 

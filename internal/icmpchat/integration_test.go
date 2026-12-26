@@ -9,14 +9,14 @@ import (
 // to a receiver reassembler exactly as the listener's handlePacket would.
 func simulateTransport(t *testing.T, rs *reassembler, m *Message, key []byte) (string, bool) {
 	t.Helper()
-	payload, err := Encode(m, key)
+	payload, err := Encode(m, "", key)
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
 	if len(payload) > maxPayload {
 		t.Fatalf("on-wire chunk %d is %d bytes, exceeds maxPayload %d", m.ChunkIdx, len(payload), maxPayload)
 	}
-	decoded, err := decode(payload, key)
+	decoded, err := decode(payload, "", key)
 	if err != nil {
 		t.Fatalf("decode: %v", err)
 	}
@@ -45,7 +45,7 @@ func TestIntegrationChunkedRoundTrip(t *testing.T) {
 	}
 
 	rs := newReassembler()
-	msgID := uint32(0xdeadbeef)
+	msgID := uint64(0xdeadbeef)
 
 	// Deliver the last chunk first to prove order-independent reassembly.
 	order := make([]int, len(chunks))
@@ -81,7 +81,7 @@ func TestIntegrationManyMessages(t *testing.T) {
 		if err != nil {
 			t.Fatalf("chunkText: %v", err)
 		}
-		msgID := uint32(1000 + i)
+		msgID := uint64(1000 + i)
 		var final string
 		for j, c := range chunks {
 			m := &Message{Name: name, Text: string(c), MsgID: msgID, ChunkIdx: uint8(j), ChunkCnt: cnt}
@@ -103,15 +103,15 @@ func TestIntegrationCipherMismatchFails(t *testing.T) {
 	receiverKey := NewKey("receiver")
 
 	m := &Message{Name: "d", Text: "secret payload", MsgID: 7, ChunkIdx: 0, ChunkCnt: 1}
-	payload, err := Encode(m, senderKey)
+	payload, err := Encode(m, "", senderKey)
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
-	if _, err := decode(payload, receiverKey); err == nil {
+	if _, err := decode(payload, "", receiverKey); err == nil {
 		t.Fatalf("expected decode to fail with the wrong key")
 	}
 	// And the correct key must succeed.
-	if _, err := decode(payload, senderKey); err != nil {
+	if _, err := decode(payload, "", senderKey); err != nil {
 		t.Fatalf("decode with correct key failed: %v", err)
 	}
 }

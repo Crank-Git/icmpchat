@@ -30,7 +30,7 @@ flowchart LR
 
 An echo request has a payload, and almost nobody looks at it. icmpchat puts the chat message there: you type at a `> ` prompt, the text rides an ICMP echo request to your peer, and their listener prints it.
 
-The part I like is the acknowledgment. The peer's kernel answers every echo request on its own, so the reply that comes back is a free delivery receipt. The sender prints `✓` when it arrives and `✗ (no reply)` when it doesn't. Nobody crafts a reply by hand.
+The part I like is the acknowledgment. The peer's kernel answers every echo request on its own, so the reply that comes back is a free delivery receipt. The sender prints `✓` when it arrives and `✗ (no reply)` when it doesn't. Nobody crafts a reply by hand. It tells you the packet reached your peer's machine, not that they've read it.
 
 From there I added chunking for long messages, optional AES-256-GCM encryption, and a relay for rooms with more than two people. The relay is also what gets macOS working, since the macOS kernel keeps incoming echo requests to itself.
 
@@ -54,6 +54,8 @@ cd icmpchat
 go build -o icmpchat .
 go build -o relay ./cmd/relay
 ```
+
+Version 2 changed the packet format, so it can't talk to v1.0.0 or v1.1.0. Upgrade the relay and every client together. An old client still prints `✓`, because the kernel answers it, but its messages go nowhere.
 
 `go install` won't work. The module path is just `icmpchat`, which the Go module proxy can't fetch.
 
@@ -133,6 +135,10 @@ sudo icmpchat --relay 192.0.2.1 --name alice --room lobby
 
 Clients poll the relay about once a second, and the relay hands queued messages back as echo **replies**. Replies do reach raw sockets on macOS, which is why relay mode works there and direct mode can't receive.
 
+In relay mode the `✓` comes from the relay itself and means it has queued your message. If the relay is down, you get `✗ (no answer from the relay)`. Deliveries that get lost are sent again until the client confirms them. The relay holds up to 256 packets per member and logs it when it has to drop any.
+
+People behind the same router can share a room.
+
 | Flag | What it does | Default |
 |---|---|---|
 | `--addr` | The relay IP that clients pass to `--relay`. | best-effort detected |
@@ -142,13 +148,13 @@ Clients poll the relay about once a second, and the relay hands queued messages 
 
 ## How it works
 
-Every payload starts with the 4-byte magic `ICHT`, so the listener ignores ordinary pings. The listener also drops echo replies and anything not from the peer. With a key, everything after the 5-byte `magic` + `ver` header is sealed, so a receiver can still filter without the key. The byte layout, the relay header and its flags are in [docs/protocol.md](docs/protocol.md).
+Every payload starts with a 4-byte magic, `ICHT` for chat and `ICHR` for relay packets, so the listener ignores ordinary pings. The listener also drops echo replies and anything not from the peer. With a key, everything after the 5-byte `magic` + `ver` header is sealed, so a receiver can still filter without the key. The byte layout and the relay header are in [docs/protocol.md](docs/protocol.md).
 
 ## Documentation
 
 | Page | What's there |
 |---|---|
-| [Protocol](docs/protocol.md) | Sender and listener sockets, the wire format, encryption, the relay's pull model and wire flags. |
+| [Protocol](docs/protocol.md) | Sender and listener sockets, the wire format, encryption, the relay's pull model. |
 | [Testing](docs/testing.md) | Every test level, what needs root, and the two-host script. |
 | [Contributing](CONTRIBUTING.md) | Branches, CI and the project layout. |
 
@@ -167,7 +173,9 @@ The e2e tests build the real binary and send to `127.0.0.1`. They skip on Linux 
 This is a toy transport, not a secure one.
 
 - Encryption hides and authenticates the message content only. Anyone on the path still sees ICMP echo traffic between your hosts, plus the 5-byte header and, in relay mode, the room name.
-- The key is `SHA-256(passphrase)` with no salt and no stretching. Use a long random passphrase.
+- The key comes from the passphrase through PBKDF2 with a fixed salt. That slows guessing down but doesn't stop it, so use a long random passphrase.
+- With a key, messages dated more than 5 minutes from your clock are dropped to stop replays. If you see a notice about that, check both clocks.
+- Without a key, anyone who can reach the relay can read a room and post to it under any name.
 - The listener and the relay run as root.
 
 ## License
