@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"sync"
+	"time"
 )
 
 // Relay header (big-endian). It fronts every packet between a client and a
@@ -32,6 +33,11 @@ const relayHeaderBase = 27
 // RelayWindow is how many deliveries a relay sends before the client confirms
 // them with a poll.
 const RelayWindow = 32
+
+// helloInterval is how often a hello may trigger a poll. Two relays on one host
+// would otherwise keep a client polling as fast as it can, since each rejects the
+// session of the other.
+const helloInterval = time.Second
 
 // RelayHeader is the visible part of a relay packet.
 type RelayHeader struct {
@@ -101,10 +107,11 @@ type RelayClient struct {
 	Room string
 
 	mu       sync.Mutex
-	sent     uint32 // Seq of the last message sent
-	session  uint64 // from the relay's last hello
-	received uint32 // Seq of the last delivery received in order
-	polled   uint32 // received, as of the last poll
+	sent     uint32    // Seq of the last message sent
+	session  uint64    // from the relay's last hello
+	received uint32    // Seq of the last delivery received in order
+	polled   uint32    // received, as of the last poll
+	hello    time.Time // when a hello last triggered a poll
 
 	pollNow chan struct{}
 }
@@ -154,6 +161,10 @@ func (c *RelayClient) accept(h RelayHeader) bool {
 		// The relay does not know this client yet, or they disagree on what was
 		// delivered. Going back is harmless, since repeated messages are ignored.
 		c.session, c.received = h.Session, h.Seq
+		if time.Since(c.hello) < helloInterval {
+			return false
+		}
+		c.hello = time.Now()
 	case h.Kind == RelayDeliver && h.Session == c.session && h.Seq == c.received+1:
 		c.received = h.Seq
 		if c.received-c.polled != RelayWindow {

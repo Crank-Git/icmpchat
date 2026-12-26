@@ -122,9 +122,17 @@ func TestMembersPerAddress(t *testing.T) {
 		t.Fatalf("one address has %d members, want at most %d", n, maxPerAddr)
 	}
 	other := "203.0.113.9"
-	pollFrom(r, other, "lobby", 1, r.session(other, "lobby", 1), 0)
+	pollFrom(r, other, "lobby", 1000, r.session(other, "lobby", 1000), 0)
 	if r.countAt(other) != 1 {
 		t.Fatal("another address could not join")
+	}
+	// Moving members to an address must not get around the limit.
+	for i := range uint64(maxPerAddr) {
+		room := fmt.Sprintf("room %d", i%3)
+		pollFrom(r, other, room, i, r.session(other, room, i), 0)
+	}
+	if n := r.countAt(other); n != maxPerAddr {
+		t.Fatalf("after moving, one address has %d members, want at most %d", n, maxPerAddr)
 	}
 }
 

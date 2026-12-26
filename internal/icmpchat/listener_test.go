@@ -296,6 +296,14 @@ func TestRelayHello(t *testing.T) {
 	default:
 		t.Fatal("a hello did not ask for a poll")
 	}
+	// Another hello right away, as from a second relay on the same host, counts
+	// but waits for the next regular poll.
+	c.accept(RelayHeader{Kind: RelayHello, Client: c.ID, Session: 99, Seq: 7, Room: c.Room})
+	select {
+	case <-c.PollNow():
+		t.Fatal("a second hello within the interval asked for a poll")
+	default:
+	}
 	if h := c.poll(); h.Kind != RelayPoll || h.Session != 99 || h.Seq != 7 {
 		t.Fatalf("next poll = %+v, want session 99 from 7", h)
 	}

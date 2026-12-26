@@ -91,15 +91,17 @@ How it works:
 
 - The relay queues each message for every *other* member of the room and answers
   with an ack. `✓` therefore means the relay has the message, not that anyone has
-  read it. If there is no other member, it answers "nobody" and keeps nothing.
+  read it. If there is no other member, it answers "nobody" and keeps nothing. A
+  member who left still counts until pruned.
 - Members **pull** their messages by polling about once a second. A poll confirms
   the deliveries received so far and asks for the next ones. Members that go quiet
   are pruned after a configurable TTL.
-- A poll with the wrong `session` gets a hello with the right one, and the client
-  polls again at once. Only then does it join the room. This happens on the first
-  poll, when a client's address changes, and after the relay restarts. The hello is
-  no larger than the poll, so polls with a forged source address cannot be used to
-  flood someone else, and they take up no memory.
+- A poll with the wrong `session` gets a hello with the right one, and the
+  client polls again at once, but not twice within a second. Only then does it
+  join the room. This happens on the first poll, when a client's address
+  changes, and after the relay restarts. The hello is no larger than the poll,
+  so polls with a forged source address cannot be used to flood someone else,
+  and they take up no memory.
 - The relay answers a poll with up to 32 deliveries, oldest first. They stay queued
   until a later poll confirms them, so lost ones are sent again. A client that
   received all 32 polls again at once.
@@ -114,6 +116,8 @@ How it works:
 Delivery is reliable up to a limit: the relay holds 256 packets per member. When a
 queue is full it drops the oldest packet not yet sent and logs that to stderr.
 Anything queued is also lost when the relay restarts or the member is pruned.
+After a restart the relay learns who is in a room from their next polls, so a
+message sent within that second can miss some members.
 
 This pull model is what makes relay mode work on macOS. The kernel answers echo
 requests itself and never passes them to raw sockets, so a macOS client cannot

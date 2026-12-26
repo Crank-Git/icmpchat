@@ -225,12 +225,12 @@ func (r *rooms) poll(addr string, h icmpchat.RelayHeader) (reply icmpchat.RelayH
 		}
 		return reply, nil
 	}
+	if (m == nil || m.addr != addr) && r.countAt(addr) >= maxPerAddr {
+		r.warnf("refusing a client at %s, which already has %d", addr, maxPerAddr)
+		reply.Kind = icmpchat.RelayDeliver
+		return reply, nil
+	}
 	if m == nil {
-		if r.countAt(addr) >= maxPerAddr {
-			r.warnf("refusing a client at %s, which already has %d", addr, maxPerAddr)
-			reply.Kind = icmpchat.RelayDeliver
-			return reply, nil
-		}
 		// Continue the client's numbering, in case it was here before.
 		m = &member{next: h.Seq + 1}
 		if r.members[h.Room] == nil {
@@ -253,14 +253,19 @@ func (r *rooms) poll(addr string, h icmpchat.RelayHeader) (reply icmpchat.RelayH
 	m.queue = slices.Delete(m.queue, 0, int(confirmed))
 	m.sent -= int(confirmed)
 	m.next += confirmed
-	if m.dropped > 0 {
-		fmt.Fprintf(os.Stderr, "relay: room %q: dropped %d packet(s) for %s, whose queue was full\n", h.Room, m.dropped, addr)
-		m.dropped = 0
-	}
+	m.logDropped(h.Room)
 	n := min(window, len(m.queue))
 	m.sent = max(m.sent, n)
 	reply.Kind, reply.Seq = icmpchat.RelayDeliver, m.next
 	return reply, slices.Clone(m.queue[:n])
+}
+
+// logDropped reports the payloads dropped since the last call, if any.
+func (m *member) logDropped(room string) {
+	if m.dropped > 0 {
+		fmt.Fprintf(os.Stderr, "relay: room %q: dropped %d packet(s) for %s, whose queue was full\n", room, m.dropped, m.addr)
+		m.dropped = 0
+	}
 }
 
 // countAt returns how many members addr has. The caller holds r.mu.
@@ -283,6 +288,7 @@ func (r *rooms) prune(deadline time.Time) {
 	for room, members := range r.members {
 		for id, m := range members {
 			if m.lastSeen.Before(deadline) {
+				m.logDropped(room)
 				delete(members, id)
 			}
 		}

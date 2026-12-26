@@ -135,7 +135,7 @@ sudo icmpchat --relay 192.0.2.1 --name alice --room lobby
 
 Clients poll the relay about once a second, and the relay hands queued messages back as echo **replies**. Replies do reach raw sockets on macOS, which is why relay mode works there and direct mode can't receive.
 
-In relay mode the `✓` comes from the relay itself and means it has queued your message. If the relay is down, you get `✗ (no answer from the relay)`, and if you're alone in the room, `✗ (nobody else is in the room)`. Deliveries that get lost are sent again until the client confirms them. The relay holds up to 256 packets per member and logs it when it has to drop any.
+In relay mode the `✓` comes from the relay itself and means it has queued your message. If the relay is down, you get `✗ (no answer from the relay)`, and if nobody else is in the room, `✗ (nobody else is in the room)`. Someone who left still counts for up to 90 seconds. Deliveries that get lost are sent again until the client confirms them. The relay holds up to 256 packets per member and logs it when it has to drop any.
 
 People behind the same router can share a room.
 
